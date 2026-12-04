@@ -1638,6 +1638,24 @@ mod tests {
     }
 
     /// A watcher on a pretend computer: its processes, the installed target and its launches.
+    /// Write a lease as RealTimeX does, with an mtime later than any written before. The watcher
+    /// rereads the lease only when its mtime or size changes. Two leases of the same size written
+    /// within one tick of a coarse file clock (CI) look unchanged, and a test then never sees the
+    /// second one. RealTimeX writes them seconds apart.
+    fn write_lease(path: &Path, text: &[u8]) {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        std::fs::write(path, text).unwrap();
+        let now = now_ms();
+        let at = LAST
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(now.max(last + 5)))
+            .map(|last| now.max(last + 5))
+            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(at as u64))
+            .unwrap();
+    }
+
     struct Pretend {
         dir: TempDir,
         procs: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, Proc>>>,
@@ -1701,7 +1719,7 @@ mod tests {
             let mut body = good();
             body["pid"] = json!(pid);
             body["restart"] = json!({ "reason": BACKEND_DOWN, "nonce": nonce, "at": iso(now_ms()) });
-            std::fs::write(self.dir.path().join(LEASE_FILE), lease_json(body)).unwrap();
+            write_lease(&self.dir.path().join(LEASE_FILE), &lease_json(body));
         }
 
         fn state(&self) -> Value {
@@ -1721,7 +1739,7 @@ mod tests {
             if let Some(reason) = exit {
                 body["exit"] = json!({ "reason": reason, "at": iso(now_ms()) });
             }
-            std::fs::write(self.dir.path().join(LEASE_FILE), lease_json(body)).unwrap();
+            write_lease(&self.dir.path().join(LEASE_FILE), &lease_json(body));
         }
 
         fn kill(&self, pid: u32) {
