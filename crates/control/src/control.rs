@@ -662,8 +662,7 @@ impl Controller {
                 refuse_when_locked()?;
                 let listed = platform::list_windows()?;
                 let displays = self.display_infos()?;
-                let windows: Vec<Value> =
-                    listed.iter().map(|w| window_json(w, &displays)).collect();
+                let windows: Vec<Value> = listed.iter().map(|w| window_json(w, &displays)).collect();
                 Ok(json!({ "windows": windows }))
             }
             "focus_window" => {
@@ -730,10 +729,7 @@ fn wayland_capture_error(error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     if platform::lock_state() == Some(true) {
-        return platform::refused(
-            "screen-locked",
-            "The screen is locked. Unlock it to see it here.",
-        );
+        return platform::refused("screen-locked", "The screen is locked. Unlock it to see it here.");
     }
     platform::refused(
         "unavailable",
@@ -1115,9 +1111,7 @@ fn capture(max_width: u32, display: Option<&str>) -> Result<platform::Shot> {
     #[cfg(target_os = "macos")]
     {
         let display = display.map(str::to_string);
-        platform::capture_bounded(move || {
-            platform::capture_display_on(display.as_deref(), max_width)
-        })
+        platform::capture_bounded(move || platform::capture_display_on(display.as_deref(), max_width))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1196,8 +1190,7 @@ impl Controller {
                 let display = display.as_deref();
                 let frame = injected_unavailable(display).and_then(|()| {
                     if platform::screenshot_needs_input() {
-                        self.input()
-                            .and_then(|input| input.frame(max_width, display))
+                        self.input().and_then(|input| input.frame(max_width, display))
                     } else {
                         capture_frame(max_width, display)
                     }
@@ -1258,9 +1251,7 @@ mod tests {
         assert!(mutter_session_gone(
             "org.freedesktop.DBus.Error.UnknownMethod: Object does not exist at path \u{201c}/org/gnome/Mutter/RemoteDesktop/Session/u3\u{201d}"
         ));
-        assert!(mutter_session_gone(
-            "no such object /org/gnome/Mutter/ScreenCast/Session/u7"
-        ));
+        assert!(mutter_session_gone("no such object /org/gnome/Mutter/ScreenCast/Session/u7"));
         assert!(!mutter_session_gone("the display's picture is short"));
     }
 
@@ -1314,23 +1305,14 @@ mod tests {
 
     #[test]
     fn ctrl_alt_delete_is_the_secure_attention_chord() {
-        assert!(secure_attention_chord(
-            "Delete",
-            ["ControlLeft", "AltLeft"].into_iter()
-        ));
+        assert!(secure_attention_chord("Delete", ["ControlLeft", "AltLeft"].into_iter()));
         assert!(secure_attention_chord(
             "Delete",
             ["AltRight", "ShiftLeft", "ControlRight"].into_iter()
         ));
-        assert!(!secure_attention_chord(
-            "Delete",
-            ["ControlLeft"].into_iter()
-        ));
+        assert!(!secure_attention_chord("Delete", ["ControlLeft"].into_iter()));
         assert!(!secure_attention_chord("Delete", ["AltLeft"].into_iter()));
-        assert!(!secure_attention_chord(
-            "Backspace",
-            ["ControlLeft", "AltLeft"].into_iter()
-        ));
+        assert!(!secure_attention_chord("Backspace", ["ControlLeft", "AltLeft"].into_iter()));
         let held: BTreeSet<u32> = [0xffe3, 0xffe9].into();
         assert!(secure_attention_keysyms(0xffff, &held));
         assert!(!secure_attention_keysyms(0xff08, &held));

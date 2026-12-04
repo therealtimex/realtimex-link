@@ -458,13 +458,7 @@ fn audit_row<T>(
 
 /// A view's row when it ends: `display`, how long, and its input (a person's isn't kept per
 /// batch, design §1.4 rule 5).
-fn audit_view(
-    shared: &Shared,
-    who: Who,
-    started: i64,
-    display: Option<String>,
-    input: serde_json::Map<String, Value>,
-) {
+fn audit_view(shared: &Shared, who: Who, started: i64, display: Option<String>, input: serde_json::Map<String, Value>) {
     if let Some(host) = shared.host.upgrade() {
         let mut detail = json!({ "durationMs": (now_ms() - started).max(0) });
         if let Some(display) = display {
@@ -676,8 +670,7 @@ fn audit_connect(host: &Host, body: &Value, admitted: &crate::host::Admitted, vi
     };
     if admitted.status == 200 {
         let client = admitted.body.get("client");
-        let control =
-            client.and_then(|c| c.pointer("/permissions/control")) == Some(&Value::Bool(true));
+        let control = client.and_then(|c| c.pointer("/permissions/control")) == Some(&Value::Bool(true));
         host.audit.note(
             Who {
                 actor: actor.into(),
@@ -991,13 +984,7 @@ async fn screenshot(
         .ok()
         .and_then(|shot| shot["display"].as_str().map(str::to_string))
         .or(display.clone());
-    audit_row(
-        &shared,
-        &signed.client,
-        "screenshot",
-        &shot,
-        json!({ "display": shown }),
-    );
+    audit_row(&shared, &signed.client, "screenshot", &shot, json!({ "display": shown }));
     let shot = match shot {
         Ok(shot) => shot,
         Err(error) => return error.into_response(),
@@ -1016,10 +1003,7 @@ async fn screenshot(
     ));
     // Its frame token (realtimex-ai-app#3055): a later wait compares with this picture.
     let frame = wait::decode_cells(&shot["cells"]).map(|cells| {
-        let shown = shot["display"]
-            .as_str()
-            .or(display.as_deref())
-            .unwrap_or("");
+        let shown = shot["display"].as_str().or(display.as_deref()).unwrap_or("");
         shared.frames.keep(
             signed.client.id(),
             shown,
@@ -1209,27 +1193,13 @@ async fn actions(
     let actions = body.get("actions");
     let detail = audit::actions_detail(actions, display.as_deref());
     if let Err(error) = require_display(&shared, display.as_deref()).await {
-        audit_row(
-            &shared,
-            &signed.client,
-            "actions",
-            &Err::<(), _>(error.clone()),
-            detail,
-        );
+        audit_row(&shared, &signed.client, "actions", &Err::<(), _>(error.clone()), detail);
         return error.into_response();
     }
     let display = display.as_deref();
-    let result = perform_actions(
-        &shared,
-        &signed.client,
-        actions,
-        false,
-        false,
-        display,
-        display,
-    )
-    .await
-    .map_err(http_error);
+    let result = perform_actions(&shared, &signed.client, actions, false, false, display, display)
+        .await
+        .map_err(http_error);
     audit_row(&shared, &signed.client, "actions", &result, detail);
     match result {
         Ok(result) => Json(result).into_response(),
@@ -1278,23 +1248,14 @@ async fn list_windows(
             // GNOME Wayland: agent-desktop lists them, under `a:` ids (§1.2).
             Err(error) if error.code.as_deref() == Some("unsupported") && crate::ax::enabled() => {
                 let host = host_of(&shared)?;
-                let live = crate::ax::Live {
-                    backend: &shared.backend,
-                    ax: &host.ax,
-                };
+                let live = crate::ax::Live { backend: &shared.backend, ax: &host.ax };
                 Ok(json!({ "windows": crate::ax::wayland_windows(&live, &host.ax).await? }))
             }
             Err(error) => Err(error),
         }
     };
     let listed = listed.await;
-    audit_row(
-        &shared,
-        &signed.client,
-        "windows",
-        &listed,
-        json!({ "display": display }),
-    );
+    audit_row(&shared, &signed.client, "windows", &listed, json!({ "display": display }));
     match listed {
         Ok(answer) => {
             let windows = windows_on(&answer, display.as_deref());
@@ -1311,9 +1272,7 @@ fn windows_on(answer: &Value, display: Option<&str>) -> Vec<Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|window| {
-            display.is_none_or(|id| window.get("display").and_then(Value::as_str) == Some(id))
-        })
+        .filter(|window| display.is_none_or(|id| window.get("display").and_then(Value::as_str) == Some(id)))
         .cloned()
         .collect()
 }
@@ -1332,22 +1291,13 @@ async fn focus_window(
     if let Some(refused) = focus_refusal(id) {
         return refused.into_response();
     }
-    let focused = shared
-        .backend
-        .call("focus_window", json!({ "window": id }))
-        .await;
+    let focused = shared.backend.call("focus_window", json!({ "window": id })).await;
     let app = focused
         .as_ref()
         .ok()
         .and_then(|answer| answer.pointer("/window/app"))
         .cloned();
-    audit_row(
-        &shared,
-        &signed.client,
-        "focus",
-        &focused,
-        json!({ "app": app }),
-    );
+    audit_row(&shared, &signed.client, "focus", &focused, json!({ "app": app }));
     match focused {
         Ok(answer) => {
             (shared.log)(&format!(
@@ -1370,10 +1320,7 @@ async fn focus_window(
 /// can't be brought forward by Link (`unsupported`, QA of realtimex-ai-app#3055); anything else
 /// that isn't a window id is a bad request.
 fn focus_refusal(id: &str) -> Option<ApiError> {
-    if id
-        .strip_prefix("a:")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if id.strip_prefix("a:").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
         return Some(
             ApiError::coded(501, "unsupported", "GNOME Wayland doesn't let Link bring a window to the front")
                 .with_suggestion(
@@ -1482,10 +1429,7 @@ async fn run_wait(shared: &Arc<Shared>, client: &str, body: &Value) -> ApiResult
     // The space `region` and `area` are in: the client's latest screenshot of the display.
     let space = match &since {
         Some(frame) => Some(frame.space),
-        None => shared
-            .frames
-            .latest(client, &shown)
-            .map(|frame| frame.space),
+        None => shared.frames.latest(client, &shown).map(|frame| frame.space),
     }
     .or_else(|| {
         lock(&shared.shot_sizes)
@@ -2041,9 +1985,7 @@ fn spawn_event_loop(shared: &Arc<Shared>) -> JoinHandle<()> {
                     let lost = Lost {
                         session,
                         display: display.to_string(),
-                        reason: text("reason")
-                            .unwrap_or(displays::DISPLAY_REMOVED)
-                            .to_string(),
+                        reason: text("reason").unwrap_or(displays::DISPLAY_REMOVED).to_string(),
                     };
                     tokio::spawn(async move { check_views(&shared, Some(lost)).await });
                 }
@@ -2324,10 +2266,7 @@ async fn select_display(
     release_input(&shared.backend, peer).await;
     let switched = shared
         .backend
-        .call(
-            "peer_display",
-            json!({ "session": session, "display": requested }),
-        )
+        .call("peer_display", json!({ "session": session, "display": requested }))
         .await;
     if let Err(error) = switched {
         let mut answer = failed(&error);
@@ -2399,13 +2338,7 @@ async fn check_views(shared: &Arc<Shared>, lost: Option<Lost>) {
             // A loss of a display this view no longer shows: already handled (review of !15).
             Some(lost) if shown.as_deref() != Some(lost.display.as_str()) => continue,
             Some(lost) => displays::lost(Some(&lost.display), &lost.reason, &list),
-            None => displays::check(
-                shown.as_deref(),
-                follows,
-                told.as_deref(),
-                &told_list,
-                &list,
-            ),
+            None => displays::check(shown.as_deref(), follows, told.as_deref(), &told_list, &list),
         };
         if let Some(target) = &checked.switch_to {
             let _idle = peer.running.write().await;
@@ -2417,10 +2350,7 @@ async fn check_views(shared: &Arc<Shared>, lost: Option<Lost>) {
             release_input(&shared.backend, &peer).await;
             let switched = shared
                 .backend
-                .call(
-                    "peer_display",
-                    json!({ "session": session, "display": target }),
-                )
+                .call("peer_display", json!({ "session": session, "display": target }))
                 .await;
             if let Err(error) = switched {
                 (shared.log)(&format!(
@@ -2743,16 +2673,8 @@ async fn run_transfer(
                     display = lock(&peer.display).clone();
                 }
                 let display = display.as_deref();
-                perform_actions(
-                    shared,
-                    client,
-                    Some(&json!([click])),
-                    false,
-                    false,
-                    display,
-                    display,
-                )
-                .await?;
+                perform_actions(shared, client, Some(&json!([click])), false, false, display, display)
+                    .await?;
             }
             let paths: Vec<String> = group
                 .paths
@@ -2936,9 +2858,7 @@ async fn poll_clipboard(shared: &Arc<Shared>) -> ApiResult<()> {
             session.parse::<u64>(),
         ) {
             // A copy here went to that viewer: a read of this computer's clipboard.
-            let viewer = lock(&shared.peers)
-                .get(&number)
-                .map(|peer| peer.who.clone());
+            let viewer = lock(&shared.peers).get(&number).map(|peer| peer.who.clone());
             if let (Some(who), Some(host)) = (viewer, shared.host.upgrade()) {
                 host.audit.note(
                     who,
@@ -3012,13 +2932,7 @@ async fn transfer(
 
 /// One `ax/*` route: signed in with view at least (acts need control, ax.rs checks), then the
 /// layer for this client, writing its Activity rows.
-async fn ax_call(
-    shared: Ctx,
-    peer: SocketAddr,
-    headers: HeaderMap,
-    body: Value,
-    op: crate::ax::Op,
-) -> Response {
+async fn ax_call(shared: Ctx, peer: SocketAddr, headers: HeaderMap, body: Value, op: crate::ax::Op) -> Response {
     let signed = signed_with!(shared, headers, peer, "view");
     let host = match host_of(&shared) {
         Ok(host) => host,
@@ -3031,56 +2945,27 @@ async fn ax_call(
     }
 }
 
-async fn ax_apps(
-    State(shared): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
+async fn ax_apps(State(shared): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
     ax_call(shared, peer, headers, json!({}), crate::ax::Op::Apps).await
 }
 
-async fn ax_snapshot(
-    State(shared): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Body64(body): Body64,
-) -> Response {
+async fn ax_snapshot(State(shared): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Body64(body): Body64) -> Response {
     ax_call(shared, peer, headers, body, crate::ax::Op::Snapshot).await
 }
 
-async fn ax_find(
-    State(shared): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Body64(body): Body64,
-) -> Response {
+async fn ax_find(State(shared): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Body64(body): Body64) -> Response {
     ax_call(shared, peer, headers, body, crate::ax::Op::Find).await
 }
 
-async fn ax_get(
-    State(shared): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Body64(body): Body64,
-) -> Response {
+async fn ax_get(State(shared): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Body64(body): Body64) -> Response {
     ax_call(shared, peer, headers, body, crate::ax::Op::Get).await
 }
 
-async fn ax_act(
-    State(shared): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Body64(body): Body64,
-) -> Response {
+async fn ax_act(State(shared): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Body64(body): Body64) -> Response {
     ax_call(shared, peer, headers, body, crate::ax::Op::Act).await
 }
 
-async fn ax_batch(
-    State(shared): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Body64(body): Body64,
-) -> Response {
+async fn ax_batch(State(shared): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Body64(body): Body64) -> Response {
     ax_call(shared, peer, headers, body, crate::ax::Op::Batch).await
 }
 
@@ -3201,10 +3086,7 @@ mod tests {
     #[test]
     fn focusing_a_gnome_wayland_window_is_unsupported() {
         let refused = focus_refusal("a:3").unwrap();
-        assert_eq!(
-            (refused.status, refused.code.as_deref()),
-            (501, Some("unsupported"))
-        );
+        assert_eq!((refused.status, refused.code.as_deref()), (501, Some("unsupported")));
         assert!(refused.suggestion.is_some());
         assert_eq!(focus_refusal("nonsense").unwrap().status, 400);
         assert_eq!(focus_refusal("a:").unwrap().status, 400);
@@ -3260,13 +3142,7 @@ mod tests {
             (shared, router)
         }
 
-        async fn send(
-            router: &Router,
-            method: &str,
-            path: &str,
-            caller: Option<&str>,
-            body: Value,
-        ) -> Response {
+        async fn send(router: &Router, method: &str, path: &str, caller: Option<&str>, body: Value) -> Response {
             let mut request = Request::builder().method(method).uri(path);
             if let Some(caller) = caller {
                 request = request.header("x-rtx-caller", caller);
@@ -3313,12 +3189,7 @@ mod tests {
         async fn every_call_needs_x_rtx_caller() {
             let dir = tempfile::tempdir().unwrap();
             let (_shared, router) = local(dir.path());
-            for (method, path) in [
-                ("POST", "/screenshot"),
-                ("POST", "/actions"),
-                ("GET", "/status"),
-                ("POST", "/stop"),
-            ] {
+            for (method, path) in [("POST", "/screenshot"), ("POST", "/actions"), ("GET", "/status"), ("POST", "/stop")] {
                 let refused = send(&router, method, path, None, json!({})).await;
                 assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{path}");
                 let bad = send(&router, method, path, Some("not json"), json!({})).await;
@@ -3363,14 +3234,7 @@ mod tests {
             assert_eq!(host.overview().await["allowIncoming"], false);
             let routes = LocalRoutes::new(Arc::downgrade(&host), log).unwrap();
 
-            let shot = send(
-                &routes.router,
-                "POST",
-                "/screenshot",
-                Some(CALLER),
-                json!({}),
-            )
-            .await;
+            let shot = send(&routes.router, "POST", "/screenshot", Some(CALLER), json!({})).await;
             assert_eq!(shot.status(), StatusCode::OK);
             let acted = send(
                 &routes.router,
@@ -3384,10 +3248,7 @@ mod tests {
             let session = host.overview().await["session"].clone();
             assert_eq!(session["active"], true, "{session}");
             assert_eq!(session["clientId"], "local:ws1:t1");
-            assert_eq!(
-                session["clientName"],
-                "RealTimeX on this computer · Thread one"
-            );
+            assert_eq!(session["clientName"], "RealTimeX on this computer · Thread one");
             assert_eq!(session["actor"], "agent");
 
             let stopped = send(&routes.router, "POST", "/stop", Some(CALLER), json!({})).await;
@@ -3398,10 +3259,7 @@ mod tests {
 
         #[test]
         fn a_local_session_is_named_after_its_thread() {
-            assert_eq!(
-                local_session_name("Thread one"),
-                "RealTimeX on this computer · Thread one"
-            );
+            assert_eq!(local_session_name("Thread one"), "RealTimeX on this computer · Thread one");
             assert_eq!(local_session_name(""), "RealTimeX on this computer");
         }
 
@@ -3437,8 +3295,7 @@ mod tests {
             let token = admitted.body["token"].as_str().unwrap().to_string();
 
             // The relay's routes (public), as a client reaches them through Public Exposure.
-            let relayed =
-                routes(&new_shared(Arc::downgrade(&host), true, false, log.clone()).unwrap());
+            let relayed = routes(&new_shared(Arc::downgrade(&host), true, false, log.clone()).unwrap());
             let status = |router: Router| {
                 let token = token.clone();
                 async move {
@@ -3459,29 +3316,17 @@ mod tests {
             host.set_incoming_for_test(false);
             let refused = status(relayed.clone()).await;
             assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-            let body = axum::body::to_bytes(refused.into_body(), 1 << 16)
-                .await
-                .unwrap();
+            let body = axum::body::to_bytes(refused.into_body(), 1 << 16).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["code"], "not-accepting", "{body}");
             assert!(host.authenticate(&token, Some("100.64.0.2")).is_none());
             // Refusals don't count toward blocking the client: still refused for Allow, not 429.
             for _ in 0..20 {
-                assert_eq!(
-                    status(relayed.clone()).await.status(),
-                    StatusCode::FORBIDDEN
-                );
+                assert_eq!(status(relayed.clone()).await.status(), StatusCode::FORBIDDEN);
             }
             // An agent on this computer still works.
             let local = LocalRoutes::new(Arc::downgrade(&host), log).unwrap();
-            let shot = send(
-                &local.router,
-                "POST",
-                "/screenshot",
-                Some(CALLER),
-                json!({}),
-            )
-            .await;
+            let shot = send(&local.router, "POST", "/screenshot", Some(CALLER), json!({})).await;
             assert_eq!(shot.status(), StatusCode::OK);
 
             host.set_incoming_for_test(true);
@@ -3503,10 +3348,7 @@ mod tests {
             let (shared, _router) = local(dir.path());
             assert_eq!(via_of(&shared), "local");
             let who = Who::client(&signed.client, via_of(&shared));
-            assert_eq!(
-                (who.client_id.as_deref(), who.via.as_str()),
-                (Some("local:ws1:t1"), "local")
-            );
+            assert_eq!((who.client_id.as_deref(), who.via.as_str()), (Some("local:ws1:t1"), "local"));
         }
     }
 
@@ -3676,9 +3518,7 @@ done
                 let op = r["op"].as_str().unwrap_or("").to_string();
                 match op.as_str() {
                     "key" => format!("key {} {}", r["code"].as_str().unwrap(), r["pressed"]),
-                    "button" => {
-                        format!("button {} {}", r["button"].as_str().unwrap(), r["pressed"])
-                    }
+                    "button" => format!("button {} {}", r["button"].as_str().unwrap(), r["pressed"]),
                     "peer_display" => format!("peer_display {} {}", r["session"], r["display"]),
                     _ => op,
                 }
@@ -3687,11 +3527,7 @@ done
             .collect();
         assert_eq!(
             ops,
-            [
-                "key ShiftLeft false",
-                "button left false",
-                "peer_display 7 \"2\""
-            ]
+            ["key ShiftLeft false", "button left false", "peer_display 7 \"2\""]
         );
 
         // Unknown: refused, the view stays where it is.
@@ -3717,17 +3553,10 @@ done
         std::fs::write(dir.path().join("displays.json"), one.to_string()).unwrap();
         check_views(&shared, None).await;
         assert_eq!(lock(&peer.display).as_deref(), Some("1"));
-        assert!(
-            peer.follows.load(Ordering::SeqCst),
-            "on the primary, it follows it now"
-        );
+        assert!(peer.follows.load(Ordering::SeqCst), "on the primary, it follows it now");
         tokio::time::sleep(Duration::from_millis(300)).await;
         let requests = requests_of(dir.path());
-        let back = requests
-            .iter()
-            .rev()
-            .find(|r| r["op"] == "peer_display")
-            .unwrap();
+        let back = requests.iter().rev().find(|r| r["op"] == "peer_display").unwrap();
         assert_eq!(back["session"], 7);
         assert_eq!(back["display"], "1");
         let pushed: Value = requests
@@ -3737,10 +3566,7 @@ done
             .expect("a displays push");
         assert_eq!(pushed["type"], "displays");
         assert_eq!(pushed["display"], "1");
-        assert_eq!(
-            pushed["fallback"],
-            json!({ "from": "2", "reason": "display_removed" })
-        );
+        assert_eq!(pushed["fallback"], json!({ "from": "2", "reason": "display_removed" }));
     }
 
     #[cfg(unix)]
@@ -3834,11 +3660,7 @@ done
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(
                 ops_of(fake.dir.path()),
-                [
-                    "key ShiftLeft false",
-                    "button left false",
-                    "peer_display \"2\""
-                ]
+                ["key ShiftLeft false", "button left false", "peer_display \"2\""]
             );
             assert!(lock(&fake.peer.held).is_empty() && lock(&fake.peer.held_keys).is_empty());
             assert_eq!(lock(&fake.peer.display).as_deref(), Some("2"));
@@ -3863,9 +3685,7 @@ done
         .unwrap();
         let click = json!({ "id": 3, "type": "actions", "display": "1",
             "actions": [{ "type": "click", "x": 5, "y": 6 }] });
-        let answer = act(&fake.shared, &fake.peer, &controller(), &click, false)
-            .await
-            .unwrap();
+        let answer = act(&fake.shared, &fake.peer, &controller(), &click, false).await.unwrap();
         assert_eq!(answer["ok"], true, "{answer}");
         assert_eq!(
             ops_of(fake.dir.path()),
@@ -3874,9 +3694,7 @@ done
         // The look: handed over to 2. The same batch now is refused.
         check_views(&fake.shared, None).await;
         let before = ops_of(fake.dir.path()).len();
-        let answer = act(&fake.shared, &fake.peer, &controller(), &click, false)
-            .await
-            .unwrap();
+        let answer = act(&fake.shared, &fake.peer, &controller(), &click, false).await.unwrap();
         assert_eq!(answer["status"], 409);
         assert_eq!(answer["code"], "display-changed");
         assert_eq!(answer["display"], "2");
@@ -3895,38 +3713,21 @@ done
         let chosen = select_display(&fake.shared, 7, &fake.peer, Some("2".into())).await;
         assert_eq!(chosen["ok"], true);
         lock(&fake.peer.held_keys).push("ControlLeft".into());
-        std::fs::write(
-            fake.dir.path().join("displays.json"),
-            list_of(&[("1", true)]).to_string(),
-        )
-        .unwrap();
-        check_views(
-            &fake.shared,
-            Some(lost_event("2", displays::DISPLAY_UNAVAILABLE)),
-        )
-        .await;
+        std::fs::write(fake.dir.path().join("displays.json"), list_of(&[("1", true)]).to_string())
+            .unwrap();
+        check_views(&fake.shared, Some(lost_event("2", displays::DISPLAY_UNAVAILABLE))).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let ops = ops_of(fake.dir.path());
-        assert_eq!(
-            &ops[ops.len() - 2..],
-            ["key ControlLeft false", "peer_display \"1\""]
-        );
+        assert_eq!(&ops[ops.len() - 2..], ["key ControlLeft false", "peer_display \"1\""]);
         assert_eq!(lock(&fake.peer.display).as_deref(), Some("1"));
         let push = pushed(fake.dir.path()).pop().expect("a displays push");
-        assert_eq!(
-            push["fallback"],
-            json!({ "from": "2", "reason": "display_unavailable" })
-        );
+        assert_eq!(push["fallback"], json!({ "from": "2", "reason": "display_unavailable" }));
         assert_eq!(push["display"], "1");
         assert_eq!(push["displays"], list_of(&[("1", true)]));
         // A lost display still listed (the list not yet filtered) is left out all the same.
         let fake = fake_view(&list_of(&[("1", true), ("2", false)]));
         *lock(&fake.peer.display) = Some("2".into());
-        check_views(
-            &fake.shared,
-            Some(lost_event("2", displays::DISPLAY_UNAVAILABLE)),
-        )
-        .await;
+        check_views(&fake.shared, Some(lost_event("2", displays::DISPLAY_UNAVAILABLE))).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let push = pushed(fake.dir.path()).pop().unwrap();
         assert_eq!(push["displays"], list_of(&[("1", true)]));
@@ -3949,10 +3750,7 @@ done
             .into_iter()
             .filter_map(|push| push.get("fallback").cloned())
             .collect();
-        let switches = ops_of(dir)
-            .iter()
-            .filter(|op| op.starts_with("peer_display"))
-            .count();
+        let switches = ops_of(dir).iter().filter(|op| op.starts_with("peer_display")).count();
         (fallbacks, switches)
     }
 
@@ -3977,8 +3775,7 @@ done
                     check_views(&fake.shared, None).await;
                 }
                 "switch" => {
-                    let answer =
-                        select_display(&fake.shared, 7, &fake.peer, Some("2".into())).await;
+                    let answer = select_display(&fake.shared, 7, &fake.peer, Some("2".into())).await;
                     assert_eq!(answer["ok"], true);
                 }
                 // The event is handled while a switch holds the view: it waits, then finds 2.
@@ -4000,30 +3797,15 @@ done
             let before_ops = ops_of(fake.dir.path());
             let before_pushes = pushed(fake.dir.path()).len();
             lock(&fake.peer.held_keys).push("ShiftLeft".into());
-            check_views(
-                &fake.shared,
-                Some(lost_event("1", displays::DISPLAY_REMOVED)),
-            )
-            .await;
+            check_views(&fake.shared, Some(lost_event("1", displays::DISPLAY_REMOVED))).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(lock(&fake.peer.display).as_deref(), Some("2"), "{how}");
-            assert_eq!(
-                ops_of(fake.dir.path()),
-                before_ops,
-                "{how}: nothing let go or switched"
-            );
+            assert_eq!(ops_of(fake.dir.path()), before_ops, "{how}: nothing let go or switched");
             assert_eq!(lock(&fake.peer.held_keys).len(), 1, "{how}");
-            assert_eq!(
-                pushed(fake.dir.path()).len(),
-                before_pushes,
-                "{how}: nothing pushed"
-            );
+            assert_eq!(pushed(fake.dir.path()).len(), before_pushes, "{how}: nothing pushed");
             for push in pushed(fake.dir.path()) {
                 assert_ne!(push["fallback"]["from"], "2", "{how}: {push}");
-                assert!(
-                    displays::has(&displays::list_of(&push), "2"),
-                    "{how}: {push}"
-                );
+                assert!(displays::has(&displays::list_of(&push), "2"), "{how}: {push}");
             }
         }
     }
@@ -4035,11 +3817,8 @@ done
     async fn one_loss_is_one_fallback_whoever_sees_it_first() {
         for event_first in [true, false] {
             let fake = fake_view(&list_of(&[("1", true), ("2", false)]));
-            std::fs::write(
-                fake.dir.path().join("displays.json"),
-                list_of(&[("2", true)]).to_string(),
-            )
-            .unwrap();
+            std::fs::write(fake.dir.path().join("displays.json"), list_of(&[("2", true)]).to_string())
+                .unwrap();
             let event = || Some(lost_event("1", displays::DISPLAY_REMOVED));
             if event_first {
                 check_views(&fake.shared, event()).await;

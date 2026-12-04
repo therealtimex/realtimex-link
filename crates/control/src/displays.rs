@@ -131,19 +131,11 @@ pub fn lost(error: &anyhow::Error) -> bool {
 /// the system's window coordinates: global points on macOS (`points`: a display's points are its
 /// pixels over its scale), virtual-desktop pixels on Windows and X11. None when it is on no
 /// display (a minimized window on Windows).
-pub fn place_window(
-    frame: [f64; 4],
-    list: &[DisplayInfo],
-    points: bool,
-) -> Option<(String, [i64; 4])> {
+pub fn place_window(frame: [f64; 4], list: &[DisplayInfo], points: bool) -> Option<(String, [i64; 4])> {
     let [x, y, width, height] = frame;
     list.iter()
         .filter_map(|display| {
-            let scale = if points && display.scale > 0.0 {
-                display.scale
-            } else {
-                1.0
-            };
+            let scale = if points && display.scale > 0.0 { display.scale } else { 1.0 };
             let (dx, dy) = (display.x as f64, display.y as f64);
             let (dw, dh) = (display.width as f64 / scale, display.height as f64 / scale);
             let overlap = |a: f64, size: f64, b: f64, other: f64| {
@@ -157,12 +149,7 @@ pub fn place_window(
             let pixels = |value: f64| (value * scale).round() as i64;
             (
                 display.id.clone(),
-                [
-                    pixels(x - dx),
-                    pixels(y - dy),
-                    pixels(width),
-                    pixels(height),
-                ],
+                [pixels(x - dx), pixels(y - dy), pixels(width), pixels(height)],
             )
         })
 }
@@ -255,10 +242,7 @@ mod tests {
         assert_eq!(map_point(left, 640.0, 360.0, (1280, 720)), (-1280.0, 420.0));
         // macOS: a Retina display to the right, in points; its picture is in pixels.
         let right = rect(1512.0, 0.0, 1920.0, 1080.0);
-        assert_eq!(
-            map_point(right, 1920.0, 1080.0, (3840, 2160)),
-            (2472.0, 540.0)
-        );
+        assert_eq!(map_point(right, 1920.0, 1080.0, (3840, 2160)), (2472.0, 540.0));
         // X11: a monitor below the primary.
         let below = rect(0.0, 1080.0, 1280.0, 1024.0);
         assert_eq!(map_point(below, 10.0, 20.0, (1280, 1024)), (10.0, 1100.0));
@@ -277,10 +261,7 @@ mod tests {
         let list = vec![display("a", true, rect(0.0, 0.0, 10.0, 10.0))];
         let error = find(&list, Some("b")).unwrap_err();
         assert!(not_found(&error));
-        assert_eq!(
-            error.downcast_ref::<DisplayNotFound>(),
-            Some(&DisplayNotFound("b".into()))
-        );
+        assert_eq!(error.downcast_ref::<DisplayNotFound>(), Some(&DisplayNotFound("b".into())));
         assert!(not_found(&error.context("screenshot")));
         assert!(!not_found(&anyhow!("other")));
         // No primary marked: the first; an empty list has none.
@@ -308,8 +289,7 @@ mod tests {
         let (locked, unlocked) = (1, 0);
         let mut gone = Unavailable::default();
         gone.note(unavailable(&injected).unwrap(), locked);
-        let ids =
-            |list: Vec<Display>| -> Vec<String> { list.into_iter().map(|d| d.info.id).collect() };
+        let ids = |list: Vec<Display>| -> Vec<String> { list.into_iter().map(|d| d.info.id).collect() };
         assert_eq!(ids(gone.filter(list(), locked)), ["main"]);
         assert_eq!(ids(gone.filter(list(), locked)), ["main"]);
         assert_eq!(ids(gone.filter(list(), unlocked)), ["main", "2"]);
@@ -343,10 +323,7 @@ mod tests {
             scale,
         };
         // macOS: a Retina laptop (1512×982 points) and a 4K display at 2× to its right.
-        let mac = [
-            info("1", 0, 3024, 1964, 2.0),
-            info("2", 1512, 3840, 2160, 2.0),
-        ];
+        let mac = [info("1", 0, 3024, 1964, 2.0), info("2", 1512, 3840, 2160, 2.0)];
         assert_eq!(
             place_window([100.0, 50.0, 800.0, 600.0], &mac, true),
             Some(("1".into(), [200, 100, 1600, 1200]))
@@ -357,19 +334,13 @@ mod tests {
             Some(("2".into(), [-224, 20, 1200, 800]))
         );
         // Windows and X11: pixels of the virtual desktop.
-        let win = [
-            info("\\\\.\\DISPLAY1", 0, 1920, 1080, 1.5),
-            info("\\\\.\\DISPLAY2", 1920, 2560, 1440, 1.0),
-        ];
+        let win = [info("\\\\.\\DISPLAY1", 0, 1920, 1080, 1.5), info("\\\\.\\DISPLAY2", 1920, 2560, 1440, 1.0)];
         assert_eq!(
             place_window([2000.0, 100.0, 800.0, 600.0], &win, false),
             Some(("\\\\.\\DISPLAY2".into(), [80, 100, 800, 600]))
         );
         // A minimized Windows window sits far off every display.
-        assert_eq!(
-            place_window([-32000.0, -32000.0, 160.0, 28.0], &win, false),
-            None
-        );
+        assert_eq!(place_window([-32000.0, -32000.0, 160.0, 28.0], &win, false), None);
         assert_eq!(place_window([0.0, 0.0, 10.0, 10.0], &[], false), None);
     }
 

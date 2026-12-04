@@ -34,20 +34,9 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(object: *const std::ffi::c_void);
-    fn CFDictionaryGetValue(
-        dictionary: *const std::ffi::c_void,
-        key: *const std::ffi::c_void,
-    ) -> *const std::ffi::c_void;
-    fn CFStringCreateWithCString(
-        allocator: *const std::ffi::c_void,
-        text: *const libc::c_char,
-        encoding: u32,
-    ) -> *const std::ffi::c_void;
-    fn CFNumberGetValue(
-        number: *const std::ffi::c_void,
-        kind: isize,
-        value: *mut std::ffi::c_void,
-    ) -> bool;
+    fn CFDictionaryGetValue(dictionary: *const std::ffi::c_void, key: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CFStringCreateWithCString(allocator: *const std::ffi::c_void, text: *const libc::c_char, encoding: u32) -> *const std::ffi::c_void;
+    fn CFNumberGetValue(number: *const std::ffi::c_void, kind: isize, value: *mut std::ffi::c_void) -> bool;
     fn CFGetTypeID(object: *const std::ffi::c_void) -> usize;
     fn CFNumberGetTypeID() -> usize;
     fn CFBooleanGetTypeID() -> usize;
@@ -69,9 +58,7 @@ fn console() -> Console {
         if dictionary.is_null() {
             return Console::default();
         }
-        let key = |name: &std::ffi::CStr| {
-            CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100)
-        };
+        let key = |name: &std::ffi::CStr| CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100);
         let on_key = key(c"kCGSSessionOnConsoleKey");
         let secure_key = key(c"kCGSSessionSecureInputPID");
         let locked_key = key(c"CGSSessionScreenIsLocked");
@@ -88,9 +75,8 @@ fn console() -> Console {
             }
             let mut out: i32 = 0;
             // kCFNumberSInt32Type
-            (CFGetTypeID(value) == CFNumberGetTypeID()
-                && CFNumberGetValue(value, 3, (&mut out as *mut i32).cast()))
-            .then_some(out)
+            (CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, 3, (&mut out as *mut i32).cast()))
+                .then_some(out)
         };
         let on_console = number(on).is_some_and(|value| value != 0);
         // The job posts only at the login window (this bridge is root's) or a locked screen
@@ -100,20 +86,12 @@ fn console() -> Console {
         let login_window = libc::getuid() == 0;
         let screen_locked = number(locked).is_some_and(|value| value != 0);
         let secure_input = (login_window || screen_locked)
-            && number(secure).is_some_and(|pid| {
-                pid > 0
-                    && os::process_path(pid)
-                        .as_deref()
-                        .is_some_and(policy::login_ui)
-            });
+            && number(secure).is_some_and(|pid| pid > 0 && os::process_path(pid).as_deref().is_some_and(policy::login_ui));
         CFRelease(on_key);
         CFRelease(secure_key);
         CFRelease(locked_key);
         CFRelease(dictionary);
-        Console {
-            on_console,
-            secure_input,
-        }
+        Console { on_console, secure_input }
     }
 }
 
@@ -127,8 +105,7 @@ fn log(line: &str) {
     let dir = if root {
         std::path::PathBuf::from("/Library/Logs/RealTimeX Link")
     } else {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Logs/RealTimeX Link")
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/RealTimeX Link")
     };
     if root {
         if os::root_dir(&dir, 0o755).is_err() {
@@ -243,8 +220,7 @@ fn serve(input: &Arc<Option<OwnedFd>>, quiet: bool) -> Ended {
     let connected = std::time::Instant::now();
     let answered = std::sync::atomic::AtomicBool::new(false);
     let result = converse(&stream, input, quiet, &answered);
-    if answered.load(std::sync::atomic::Ordering::Relaxed) || connected.elapsed() >= ANSWERED_AFTER
-    {
+    if answered.load(std::sync::atomic::Ordering::Relaxed) || connected.elapsed() >= ANSWERED_AFTER {
         return Ended::Answered(result.err().map(|error| error.to_string()));
     }
     Ended::Unanswered(match result {
@@ -268,10 +244,7 @@ fn converse(
     send(stream, &serde_json::to_value(&hello).unwrap_or_default())?;
     send_status(stream, now)?;
     if !quiet {
-        log(&format!(
-            "hello sent (on console: {}, secure input: {})",
-            now.on_console, now.secure_input
-        ));
+        log(&format!("hello sent (on console: {}, secure input: {})", now.on_console, now.secure_input));
     }
     let helper: Arc<Mutex<Option<Helper>>> = Arc::new(Mutex::new(None));
     // Until this connection ends: the console thread stops with it.
@@ -289,10 +262,7 @@ fn converse(
             }
             let next = console();
             if next != now {
-                log(&format!(
-                    "console: on {}, secure input {}",
-                    next.on_console, next.secure_input
-                ));
+                log(&format!("console: on {}, secure input {}", next.on_console, next.secure_input));
                 now = next;
                 release(&input);
                 if send_status(&stream, now).is_err() {
@@ -330,19 +300,12 @@ fn converse(
                 match Helper::start(session, input) {
                     Ok((started, theirs)) => {
                         log(&format!("helper started for a {session:?} session"));
-                        os::send_fd(
-                            stream.as_raw_fd(),
-                            theirs.as_raw_fd(),
-                            b"{\"op\":\"started\"}\n",
-                        )?;
+                        os::send_fd(stream.as_raw_fd(), theirs.as_raw_fd(), b"{\"op\":\"started\"}\n")?;
                         *slot = Some(started);
                     }
                     Err(error) => {
                         log(&format!("the helper didn't start: {error}"));
-                        send(
-                            &stream,
-                            &serde_json::json!({"op": "failed", "error": error.to_string()}),
-                        )?
+                        send(&stream, &serde_json::json!({"op": "failed", "error": error.to_string()}))?
                     }
                 }
             }
@@ -397,20 +360,14 @@ struct Helper {
 
 impl Helper {
     /// Start rtx-control and the relay; returns the daemon's end of the new connection.
-    fn start(
-        session: policy::Session,
-        input: &Arc<Option<OwnedFd>>,
-    ) -> std::io::Result<(Helper, OwnedFd)> {
+    fn start(session: policy::Session, input: &Arc<Option<OwnedFd>>) -> std::io::Result<(Helper, OwnedFd)> {
         let control = std::env::current_exe()?
             .parent()
             .map(|dir| dir.join("rtx-control"))
             .ok_or_else(|| std::io::Error::other("no folder"))?;
         let (ours, theirs) = os::socketpair(libc::SOCK_STREAM)?;
         let mut command = crate::util::command(control);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let channel: &Option<OwnedFd> = input;
         if let Some(fd) = channel.as_ref().map(AsRawFd::as_raw_fd) {
             // The one intended exec that gets the channel (C1): it is fd 3 in rtx-control.
@@ -426,14 +383,8 @@ impl Helper {
             }
         }
         let mut child = command.spawn()?;
-        let mut to_helper = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("no stdin"))?;
-        let from_helper = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("no stdout"))?;
+        let mut to_helper = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
+        let from_helper = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
         let daemon = UnixStream::from(ours);
         // Helper → daemon, as it is. A job send that failed (a full channel) may have dropped a
         // key-up: the job lets go of everything (Addendum 6).
@@ -454,10 +405,7 @@ impl Helper {
             let mut answers = daemon.try_clone().ok();
             for line in BufReader::new(daemon).lines().map_while(Result::ok) {
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-                let op = request
-                    .get("op")
-                    .and_then(|op| op.as_str())
-                    .unwrap_or_default();
+                let op = request.get("op").and_then(|op| op.as_str()).unwrap_or_default();
                 match policy::bridge_allows(session, op) {
                     Ok(()) => {
                         if writeln!(to_helper, "{line}").is_err() {

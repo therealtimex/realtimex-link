@@ -414,14 +414,8 @@ fn paint_icon(painter: &egui::Painter, icon: Icon, center: egui::Pos2, stroke: S
                 let p = |x: f32, y: f32| center + egui::vec2(x, y);
                 // The lid, its handle, the can and two slats.
                 painter.line_segment([p(-6.5, -4.0), p(6.5, -4.0)], stroke);
-                painter.line(
-                    vec![p(-2.5, -4.0), p(-2.5, -6.5), p(2.5, -6.5), p(2.5, -4.0)],
-                    stroke,
-                );
-                painter.line(
-                    vec![p(-5.0, -4.0), p(-4.2, 6.5), p(4.2, 6.5), p(5.0, -4.0)],
-                    stroke,
-                );
+                painter.line(vec![p(-2.5, -4.0), p(-2.5, -6.5), p(2.5, -6.5), p(2.5, -4.0)], stroke);
+                painter.line(vec![p(-5.0, -4.0), p(-4.2, 6.5), p(4.2, 6.5), p(5.0, -4.0)], stroke);
                 painter.line_segment([p(-1.6, -1.0), p(-1.6, 4.0)], stroke);
                 painter.line_segment([p(1.6, -1.0), p(1.6, 4.0)], stroke);
             }

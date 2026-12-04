@@ -259,10 +259,7 @@ fn merge(activity: &mut Activity, page: &Value) {
         return;
     }
     remember_local(activity, &fresh);
-    activity.dropped = page
-        .get("dropped")
-        .and_then(Value::as_u64)
-        .unwrap_or(activity.dropped);
+    activity.dropped = page.get("dropped").and_then(Value::as_u64).unwrap_or(activity.dropped);
     let mut added: Vec<Value> = fresh.into_iter().filter(|e| id_of(e) > newest).collect();
     added.append(&mut activity.entries);
     activity.entries = added;
@@ -292,12 +289,7 @@ fn combo_chrome(ui: &egui::Ui) -> f32 {
 /// How wide `text` is on one line, in the button font.
 fn text_width(ui: &egui::Ui, text: &str) -> f32 {
     egui::WidgetText::from(text)
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Button,
-        )
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
         .size()
         .x
 }
@@ -344,9 +336,7 @@ fn older(shared: &Shared, ctx: &egui::Context) {
     let (generation, client, before) = {
         let mut state = lock(shared);
         let activity = &mut state.activity;
-        let Some(before) = start_older(activity) else {
-            return;
-        };
+        let Some(before) = start_older(activity) else { return };
         (activity.generation, activity.client.clone(), before)
     };
     let (shared, ctx) = (shared.clone(), ctx.clone());
@@ -580,10 +570,7 @@ fn duration(ms: u64) -> String {
     if minutes < 1 {
         t("activity.underMinute")
     } else if minutes < 60 {
-        tf(
-            "activity.minutes",
-            &[("count", minutes.to_string().as_str())],
-        )
+        tf("activity.minutes", &[("count", minutes.to_string().as_str())])
     } else {
         tf(
             "activity.hoursMinutes",
@@ -674,20 +661,11 @@ struct Totals {
 impl Totals {
     fn add_actions(&mut self, entry: &Value) {
         let kinds = detail(entry, "kinds");
-        let n = |name: &str| {
-            kinds
-                .and_then(|k| k.get(name))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-        };
+        let n = |name: &str| kinds.and_then(|k| k.get(name)).and_then(Value::as_u64).unwrap_or(0);
         self.clicks += n("click") + n("double_click") + n("right_click");
         self.scrolls += n("scroll");
         self.typing |= n("type") > 0 || n("printable") > 0 || n("paste") > 0;
-        for key in detail(entry, "keys")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for key in detail(entry, "keys").and_then(Value::as_array).into_iter().flatten() {
             if let Some(key) = key.as_str().map(key_name) {
                 if !self.keys.contains(&key) {
                     self.keys.push(key);
@@ -720,10 +698,7 @@ impl Totals {
             parts.push(t("activity.total.typing"));
         }
         if !self.keys.is_empty() {
-            parts.push(tf(
-                "activity.total.keys",
-                &[("keys", self.keys.join(", ").as_str())],
-            ));
+            parts.push(tf("activity.total.keys", &[("keys", self.keys.join(", ").as_str())]));
         }
         if self.controls > 0 {
             parts.push(count("activity.total.controls", self.controls));
@@ -732,10 +707,7 @@ impl Totals {
             parts.push(count("activity.total.reads", self.reads));
         }
         if !self.apps.is_empty() {
-            parts.push(tf(
-                "activity.total.apps",
-                &[("apps", self.apps.join(", ").as_str())],
-            ));
+            parts.push(tf("activity.total.apps", &[("apps", self.apps.join(", ").as_str())]));
         }
         parts.join(" · ")
     }
@@ -744,12 +716,7 @@ impl Totals {
 /// A routine step: its sentence after the name (`{name} …`), its step line, and its caption.
 fn step(entry: &Value) -> (Sentence, Sentence, Option<String>) {
     let kind = str_of(entry, "kind");
-    let both = |key: &str| {
-        (
-            Sentence::new(format!("activity.{key}")),
-            Sentence::new(format!("activity.step.{key}")),
-        )
-    };
+    let both = |key: &str| (Sentence::new(format!("activity.{key}")), Sentence::new(format!("activity.step.{key}")));
     let (row, line, caption) = match kind {
         "screenshot" => {
             let (row, line) = both("screenshot");
@@ -773,28 +740,15 @@ fn step(entry: &Value) -> (Sentence, Sentence, Option<String>) {
         "wait" => {
             let (row, line) = both("wait");
             let changed = detail(entry, "changed").and_then(Value::as_bool);
-            let caption = changed.map(|c| {
-                t(if c {
-                    "activity.changed"
-                } else {
-                    "activity.noChange"
-                })
-            });
+            let caption = changed.map(|c| t(if c { "activity.changed" } else { "activity.noChange" }));
             (row, line, caption)
         }
         "ax-read" => {
             let (row, line) = both("axRead");
             let app = app_of(entry);
             let reads = detail_u64(entry, "count").max(1);
-            let caption = tf(
-                "activity.total.reads",
-                &[("count", reads.to_string().as_str())],
-            );
-            (
-                row.with("app", app.clone()),
-                line.with("app", app),
-                Some(caption),
-            )
+            let caption = tf("activity.total.reads", &[("count", reads.to_string().as_str())]);
+            (row.with("app", app.clone()), line.with("app", app), Some(caption))
         }
         "ax-act" => {
             let verb = verb_of(detail_str(entry, "action").unwrap_or(""));
@@ -835,9 +789,7 @@ fn describe(entry: &Value, names: &Names) -> Shown {
     let you = t("activity.you");
     match kind {
         "connect" => match outcome {
-            "pending" => {
-                shown.sentence = Sentence::new("activity.askedToConnect").with("name", name)
-            }
+            "pending" => shown.sentence = Sentence::new("activity.askedToConnect").with("name", name),
             "ok" => {
                 shown.sentence = Sentence::new("activity.connected").with("name", name);
                 let control = detail_str(entry, "permission") == Some("control");
@@ -885,28 +837,16 @@ fn describe(entry: &Value, names: &Names) -> Shown {
         }
         "view" => {
             let input = detail(entry, "input");
-            let n = |k: &str| {
-                input
-                    .and_then(|i| i.get(k))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            };
+            let n = |k: &str| input.and_then(|i| i.get(k)).and_then(Value::as_u64).unwrap_or(0);
             let any = input
                 .and_then(Value::as_object)
                 .is_some_and(|i| i.values().any(|v| v.as_u64().unwrap_or(0) > 0));
-            let key = if any {
-                "activity.controlled"
-            } else {
-                "activity.viewed"
-            };
+            let key = if any { "activity.controlled" } else { "activity.viewed" };
             shown.sentence = Sentence::new(key).with("name", name);
             let length = detail_u64(entry, "durationMs");
             let mut caption = vec![duration(length)];
             if n("click") > 0 {
-                caption.push(tf(
-                    "activity.total.clicks",
-                    &[("count", n("click").to_string().as_str())],
-                ));
+                caption.push(tf("activity.total.clicks", &[("count", n("click").to_string().as_str())]));
             }
             if n("key") > 0 {
                 caption.push(t("activity.keyboard"));
@@ -930,8 +870,7 @@ fn describe(entry: &Value, names: &Names) -> Shown {
             shown.captions.push(t(&caption));
         }
         "transfer" => {
-            let folder =
-                detail_str(entry, "folder").map_or_else(|| t("activity.aFolder"), str::to_string);
+            let folder = detail_str(entry, "folder").map_or_else(|| t("activity.aFolder"), str::to_string);
             let count = detail_u64(entry, "count");
             let files = tf(
                 "activity.files",
@@ -960,10 +899,7 @@ fn describe(entry: &Value, names: &Names) -> Shown {
                 shown.files = Some(if more > 0 {
                     tf(
                         "activity.filesMore",
-                        &[
-                            ("names", joined.as_str()),
-                            ("count", more.to_string().as_str()),
-                        ],
+                        &[("names", joined.as_str()), ("count", more.to_string().as_str())],
                     )
                 } else {
                     joined
@@ -974,10 +910,9 @@ fn describe(entry: &Value, names: &Names) -> Shown {
             shown.actor = None;
             shown.sentence = Sentence::new("activity.auditCleared").with("you", you);
             let rows = detail_u64(entry, "rows");
-            shown.captions.push(tf(
-                "activity.deleted",
-                &[("count", rows.to_string().as_str())],
-            ));
+            shown
+                .captions
+                .push(tf("activity.deleted", &[("count", rows.to_string().as_str())]));
         }
         _ => {
             let (row, _, caption) = step(entry);
@@ -1062,10 +997,7 @@ fn summarize(run: Vec<Value>, names: &Names) -> Shown {
         sentence: Sentence::new(key).with("name", names.of(first)),
         actor: actor(first),
         badge: None,
-        captions: vec![totals.text()]
-            .into_iter()
-            .filter(|t| !t.is_empty())
-            .collect(),
+        captions: vec![totals.text()].into_iter().filter(|t| !t.is_empty()).collect(),
         files: None,
         steps: run,
     }
@@ -1115,17 +1047,7 @@ impl LinkApp {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let (
-            load_state,
-            entries,
-            next,
-            dropped,
-            client,
-            older_state,
-            polled,
-            focus_filter,
-            local_callers,
-        ) = {
+        let (load_state, entries, next, dropped, client, older_state, polled, focus_filter, local_callers) = {
             let mut state = lock(&self.shared);
             let activity = &mut state.activity;
             (
@@ -1238,9 +1160,7 @@ impl LinkApp {
             }
             let clearable = ready && entries.iter().any(|e| str_of(e, "kind") != "audit-cleared");
             let clear = ui
-                .add_enabled_ui(clearable, |ui| {
-                    theme::icon_text_button(ui, theme::Icon::Trash, &clear_label)
-                })
+                .add_enabled_ui(clearable, |ui| theme::icon_text_button(ui, theme::Icon::Trash, &clear_label))
                 .inner;
             if std::mem::take(&mut self.activity.focus_clear) {
                 clear.request_focus();
@@ -1276,20 +1196,14 @@ impl LinkApp {
         }
         if dropped > 0 {
             alert(ui, Tone::Warning, &t("activity.droppedTitle"), |ui| {
-                ui.label(tf(
-                    "activity.droppedText",
-                    &[("count", dropped.to_string().as_str())],
-                ));
+                ui.label(tf("activity.droppedText", &[("count", dropped.to_string().as_str())]));
             });
         }
         if entries.is_empty() && next.is_none() {
             let chosen = client.as_deref().and_then(name_of_choice);
             card(ui, |ui| match chosen {
                 Some(name) => {
-                    ui.label(semibold(tf(
-                        "activity.filteredTitle",
-                        &[("name", name.as_str())],
-                    )));
+                    ui.label(semibold(tf("activity.filteredTitle", &[("name", name.as_str())])));
                     caption(ui, t("activity.filteredText"));
                 }
                 None => {
@@ -1325,9 +1239,7 @@ impl LinkApp {
             } else {
                 t("activity.showOlder")
             };
-            let more = ui
-                .push_id("activity-show-older", |ui| ui.button(label))
-                .inner;
+            let more = ui.push_id("activity-show-older", |ui| ui.button(label)).inner;
             if more.clicked() {
                 older(&self.shared, ctx);
             }
@@ -1355,8 +1267,7 @@ impl LinkApp {
                 match &row.badge {
                     Some((badge_text, tone)) => {
                         ui.horizontal_top(|ui| {
-                            let room = (ui.available_width() - badge_width(ui, badge_text) - 8.0)
-                                .max(80.0);
+                            let room = (ui.available_width() - badge_width(ui, badge_text) - 8.0).max(80.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(room, 0.0),
                                 egui::Layout::top_down(egui::Align::Min),
@@ -1403,10 +1314,7 @@ impl LinkApp {
         let label = if open {
             t("activity.hideSteps")
         } else {
-            tf(
-                "activity.showSteps",
-                &[("count", steps.len().to_string().as_str())],
-            )
+            tf("activity.showSteps", &[("count", steps.len().to_string().as_str())])
         };
         let toggle = ui.push_id(("run", key), |ui| ui.link(label)).inner;
         if toggle.clicked() {
@@ -1472,27 +1380,9 @@ mod tests {
         let names = Names { clients: &clients };
         let t0 = 100 * MIN;
         let entries = vec![
-            entry(
-                9,
-                t0 + 30 * MIN,
-                "c1",
-                "transfer",
-                json!({ "op": "get", "count": 1, "files": ["a.pdf"], "bytes": 10 }),
-            ),
-            entry(
-                8,
-                t0 + 3 * MIN,
-                "c1",
-                "actions",
-                json!({ "kinds": { "click": 2, "printable": 3 }, "keys": ["ctrl+s"] }),
-            ),
-            entry(
-                7,
-                t0 + 2 * MIN,
-                "c1",
-                "ax-act",
-                json!({ "app": "EXCEL.EXE", "action": "set-value", "role": "text field" }),
-            ),
+            entry(9, t0 + 30 * MIN, "c1", "transfer", json!({ "op": "get", "count": 1, "files": ["a.pdf"], "bytes": 10 })),
+            entry(8, t0 + 3 * MIN, "c1", "actions", json!({ "kinds": { "click": 2, "printable": 3 }, "keys": ["ctrl+s"] })),
+            entry(7, t0 + 2 * MIN, "c1", "ax-act", json!({ "app": "EXCEL.EXE", "action": "set-value", "role": "text field" })),
             entry(6, t0 + MIN, "c1", "screenshot", json!({})),
             entry(5, t0, "c1", "screenshot", json!({})),
             // 20 minutes earlier: a new run, of one step.
@@ -1533,13 +1423,7 @@ mod tests {
     #[test]
     fn owner_and_connection_rows_are_worded_by_change_and_outcome() {
         let names = Names { clients: &[] };
-        let mut access = entry(
-            1,
-            0,
-            "c2",
-            "access",
-            json!({ "change": "permission", "permission": "view" }),
-        );
+        let mut access = entry(1, 0, "c2", "access", json!({ "change": "permission", "permission": "view" }));
         access["actor"] = json!("owner");
         let shown = describe(&access, &names);
         assert_eq!(shown.sentence.key, "activity.access.view");
@@ -1550,64 +1434,34 @@ mod tests {
         refused["clientName"] = json!("DESKTOP-JH21");
         let shown = describe(&refused, &names);
         assert_eq!(shown.sentence.key, "activity.couldNotConnect");
-        assert_eq!(
-            shown.sentence.args,
-            vec![("name", "DESKTOP-JH21".to_string())]
-        );
+        assert_eq!(shown.sentence.args, vec![("name", "DESKTOP-JH21".to_string())]);
         assert_eq!(shown.captions, vec![t("activity.reason.requestExpired")]);
         let mut pending = entry(3, 0, "", "connect", json!({}));
         pending["outcome"] = json!("pending");
-        assert_eq!(
-            describe(&pending, &names).sentence.key,
-            "activity.askedToConnect"
-        );
+        assert_eq!(describe(&pending, &names).sentence.key, "activity.askedToConnect");
         let mut unknown = access.clone();
         unknown["detail"] = json!({ "change": "something-new" });
-        assert_eq!(
-            describe(&unknown, &names).sentence.key,
-            "activity.access.other"
-        );
+        assert_eq!(describe(&unknown, &names).sentence.key, "activity.access.other");
         // An agent on this computer.
-        let mut local = entry(
-            4,
-            0,
-            "local:w1:t1",
-            "ax-read",
-            json!({ "app": "Calculator", "count": 3 }),
-        );
+        let mut local = entry(4, 0, "local:w1:t1", "ax-read", json!({ "app": "Calculator", "count": 3 }));
         local["via"] = json!("local");
         local["clientName"] = json!("Fix invoices");
-        assert_eq!(
-            names.of(&local),
-            tf("activity.localName", &[("name", "Fix invoices")])
-        );
+        assert_eq!(names.of(&local), tf("activity.localName", &[("name", "Fix invoices")]));
     }
 
     #[test]
     fn agents_on_this_computer_used_or_read_apps() {
         let names = Names { clients: &[] };
         let local = |id: i64, at: i64, kind: &str, outcome: &str| {
-            let mut e = entry(
-                id,
-                at,
-                "local:w1:t1",
-                kind,
-                json!({ "app": "Calculator", "count": 1, "action": "click", "role": "button" }),
-            );
+            let mut e = entry(id, at, "local:w1:t1", kind, json!({ "app": "Calculator", "count": 1, "action": "click", "role": "button" }));
             e["via"] = json!("local");
             e["clientName"] = json!("Fix invoices");
             e["outcome"] = json!(outcome);
             e
         };
-        let reads = fold(
-            &[local(2, MIN, "ax-read", "ok"), local(1, 0, "ax-read", "ok")],
-            &names,
-        );
+        let reads = fold(&[local(2, MIN, "ax-read", "ok"), local(1, 0, "ax-read", "ok")], &names);
         assert_eq!(reads[0].sentence.key, "activity.readApps");
-        let used = fold(
-            &[local(2, MIN, "ax-act", "ok"), local(1, 0, "ax-read", "ok")],
-            &names,
-        );
+        let used = fold(&[local(2, MIN, "ax-act", "ok"), local(1, 0, "ax-read", "ok")], &names);
         assert_eq!(used[0].sentence.key, "activity.usedApps");
         let mut locked = local(3, 0, "ax-act", "refused");
         locked["code"] = json!("screen-locked");
@@ -1616,26 +1470,14 @@ mod tests {
         assert_eq!(shown.captions, vec![t("activity.reason.screenLocked")]);
         // The filter learns each caller once.
         let mut activity = Activity::default();
-        remember_local(
-            &mut activity,
-            &[local(5, 0, "ax-read", "ok"), local(4, 0, "ax-act", "ok")],
-        );
-        assert_eq!(
-            activity.local,
-            vec![("local:w1:t1".to_string(), "Fix invoices".to_string())]
-        );
+        remember_local(&mut activity, &[local(5, 0, "ax-read", "ok"), local(4, 0, "ax-act", "ok")]);
+        assert_eq!(activity.local, vec![("local:w1:t1".to_string(), "Fix invoices".to_string())]);
     }
 
     #[test]
     fn a_view_says_how_long_and_whether_it_controlled() {
         let names = Names { clients: &[] };
-        let view = entry(
-            1,
-            60 * MIN,
-            "c2",
-            "view",
-            json!({ "durationMs": 21 * MIN, "input": { "click": 48, "key": 210 } }),
-        );
+        let view = entry(1, 60 * MIN, "c2", "view", json!({ "durationMs": 21 * MIN, "input": { "click": 48, "key": 210 } }));
         let shown = describe(&view, &names);
         assert_eq!(shown.sentence.key, "activity.controlled");
         assert_eq!(shown.from, Some(39 * MIN));
@@ -1668,18 +1510,12 @@ mod tests {
             next: Some(4),
             ..Activity::default()
         };
-        merge(
-            &mut activity,
-            &json!({ "entries": [{ "id": 7 }, { "id": 6 }, { "id": 5 }], "next": 5, "dropped": 2 }),
-        );
+        merge(&mut activity, &json!({ "entries": [{ "id": 7 }, { "id": 6 }, { "id": 5 }], "next": 5, "dropped": 2 }));
         let ids: Vec<i64> = activity.entries.iter().map(id_of).collect();
         assert_eq!(ids, [7, 6, 5, 4]);
         assert_eq!((activity.next, activity.dropped), (Some(4), 2));
         // Cleared elsewhere: the ids start again, and so does the list.
-        merge(
-            &mut activity,
-            &json!({ "entries": [{ "id": 1 }], "next": null }),
-        );
+        merge(&mut activity, &json!({ "entries": [{ "id": 1 }], "next": null }));
         assert_eq!(activity.entries.iter().map(id_of).collect::<Vec<_>>(), [1]);
         assert_eq!(activity.next, None);
     }
@@ -1751,43 +1587,24 @@ mod tests {
 
     #[test]
     fn a_fresh_load_of_everything_rebuilds_the_agents_in_the_filter() {
-        let local = |id: i64, client: &str, name: &str| json!({ "id": id, "clientId": client, "clientName": name, "via": "local" });
+        let local = |id: i64, client: &str, name: &str| {
+            json!({ "id": id, "clientId": client, "clientName": name, "via": "local" })
+        };
         let mut activity = Activity::default();
-        fresh_page(
-            &mut activity,
-            &json!({ "entries": [local(2, "local:w1:t1", "Q3 report"), local(1, "local:w1:t2", "Inbox triage")] }),
-        );
+        fresh_page(&mut activity, &json!({ "entries": [local(2, "local:w1:t1", "Q3 report"), local(1, "local:w1:t2", "Inbox triage")] }));
         assert_eq!(activity.local.len(), 2);
         // After Clear: only the note is left, and the agents go from the filter (review C5).
-        fresh_page(
-            &mut activity,
-            &json!({ "entries": [{ "id": 1, "kind": "audit-cleared", "via": "public" }] }),
-        );
+        fresh_page(&mut activity, &json!({ "entries": [{ "id": 1, "kind": "audit-cleared", "via": "public" }] }));
         assert!(activity.local.is_empty());
         // Filtered to one computer, a load only adds.
-        fresh_page(
-            &mut activity,
-            &json!({ "entries": [local(3, "local:w1:t1", "Q3 report")] }),
-        );
+        fresh_page(&mut activity, &json!({ "entries": [local(3, "local:w1:t1", "Q3 report")] }));
         activity.client = Some("c-office".into());
-        fresh_page(
-            &mut activity,
-            &json!({ "entries": [{ "id": 4, "clientId": "c-office", "via": "public" }] }),
-        );
-        assert_eq!(
-            activity.local,
-            vec![("local:w1:t1".to_string(), "Q3 report".to_string())]
-        );
+        fresh_page(&mut activity, &json!({ "entries": [{ "id": 4, "clientId": "c-office", "via": "public" }] }));
+        assert_eq!(activity.local, vec![("local:w1:t1".to_string(), "Q3 report".to_string())]);
         // A starting-over refresh of everything rebuilds too.
         activity.client = None;
-        merge(
-            &mut activity,
-            &json!({ "entries": [local(1, "local:w2:t9", "New run")], "next": null }),
-        );
-        assert_eq!(
-            activity.local,
-            vec![("local:w2:t9".to_string(), "New run".to_string())]
-        );
+        merge(&mut activity, &json!({ "entries": [local(1, "local:w2:t9", "New run")], "next": null }));
+        assert_eq!(activity.local, vec![("local:w2:t9".to_string(), "New run".to_string())]);
     }
 
     #[test]
@@ -1800,10 +1617,7 @@ mod tests {
         assert_eq!(start_older(&mut activity), None);
         // The page goes below; nothing takes the focus (contract Addendum 2).
         assert!(took_older(&mut activity, 201, &page(101..=200, true)));
-        assert_eq!(
-            (ids(&activity).len(), activity.next, activity.older),
-            (200, Some(101), Load::Idle)
-        );
+        assert_eq!((ids(&activity).len(), activity.next, activity.older), (200, Some(101), Load::Idle));
         assert!(!activity.focus_filter);
         // The last page: no `next`, so the end caption replaces the button; still no focus move.
         assert_eq!(start_older(&mut activity), Some(101));
@@ -1846,64 +1660,19 @@ mod tests {
             "activity.readApps".into(),
             "activity.couldNotUseApps".into(),
         ];
-        for key in [
-            "allowed",
-            "denied",
-            "full",
-            "view",
-            "blocked",
-            "allowedAgain",
-            "removed",
-            "disconnected",
-            "newPassword",
-            "other",
-        ] {
+        for key in ["allowed", "denied", "full", "view", "blocked", "allowedAgain", "removed", "disconnected", "newPassword", "other"] {
             keys.push(format!("activity.access.{key}"));
         }
-        for kind in [
-            "screenshot",
-            "actions",
-            "windows",
-            "focus",
-            "wait",
-            "axRead",
-            "axAct",
-            "clipboard",
-            "transfer",
-            "view",
-            "other",
-        ] {
+        for kind in ["screenshot", "actions", "windows", "focus", "wait", "axRead", "axAct", "clipboard", "transfer", "view", "other"] {
             keys.push(format!("activity.tried.{kind}"));
         }
-        for verb in [
-            "click",
-            "set-value",
-            "type",
-            "toggle",
-            "select",
-            "expand",
-            "collapse",
-            "scroll-to",
-            "?",
-        ] {
+        for verb in ["click", "set-value", "type", "toggle", "select", "expand", "collapse", "scroll-to", "?"] {
             let verb = verb_of(verb);
             keys.push(format!("activity.axAct.{verb}"));
             keys.push(format!("activity.step.axAct.{verb}"));
         }
-        for code in [
-            "wrong-password",
-            "password-required",
-            "access-revoked",
-            "credential-reset",
-            "not-accepting",
-            "rate-limited",
-            "request-expired",
-            "view-only",
-            "input-blocked",
-            "screen-locked",
-            "permission-missing",
-            "focus-refused",
-        ] {
+        for code in ["wrong-password", "password-required", "access-revoked", "credential-reset", "not-accepting",
+            "rate-limited", "request-expired", "view-only", "input-blocked", "screen-locked", "permission-missing", "focus-refused"] {
             assert_ne!(reason(code), t("activity.reason.other"), "{code}");
         }
         for key in keys {

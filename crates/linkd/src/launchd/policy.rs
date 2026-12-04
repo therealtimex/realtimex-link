@@ -154,28 +154,11 @@ impl Session {
 /// owner's own (pasted files sit in the owner's 0700 temporary folder).
 pub fn bridge_allows(session: Session, op: &str) -> Result<(), &'static str> {
     const LOGIN_WINDOW: [&str; 13] = [
-        "start",
-        "stop",
-        "status",
-        "screenshot",
-        "displays",
-        "move",
-        "button",
-        "keysym",
-        "key",
-        "scroll",
-        "paste_text",
-        "clipboard_seq",
-        "permissions",
+        "start", "stop", "status", "screenshot", "displays", "move", "button", "keysym", "key",
+        "scroll", "paste_text", "clipboard_seq", "permissions",
     ];
     // `ax` (#3055 §2.2): user sessions only; the login window has no user apps.
-    const OTHER_USER: [&str; 5] = [
-        "paste_image",
-        "clipboard_read",
-        "windows",
-        "focus_window",
-        "ax",
-    ];
+    const OTHER_USER: [&str; 5] = ["paste_image", "clipboard_read", "windows", "focus_window", "ax"];
     const OWNER_ONLY: [&str; 2] = ["paste_files", "request_permission"];
     let allowed = LOGIN_WINDOW.contains(&op)
         || op.starts_with("peer_")
@@ -203,10 +186,7 @@ pub fn login_ui(path: &str) -> bool {
 pub fn job_started(print: Option<&str>) -> Option<bool> {
     match print {
         None => Some(false),
-        Some(text) => text
-            .lines()
-            .any(|line| line.trim() == "state = running")
-            .then_some(true),
+        Some(text) => text.lines().any(|line| line.trim() == "state = running").then_some(true),
     }
 }
 
@@ -222,11 +202,7 @@ pub enum Startup {
 
 /// Check `print` (`launchctl print <job>`) up to `checks` times, with `sleep` between, until
 /// the job runs or is gone. Only a job seen running counts as started.
-pub fn wait_for_start(
-    checks: u32,
-    mut print: impl FnMut() -> Option<String>,
-    mut sleep: impl FnMut(),
-) -> Startup {
+pub fn wait_for_start(checks: u32, mut print: impl FnMut() -> Option<String>, mut sleep: impl FnMut()) -> Startup {
     for check in 0..checks {
         match job_started(print().as_deref()) {
             Some(true) => return Startup::Running,
@@ -279,9 +255,7 @@ pub fn restart_session_jobs(
             let outcome = match needs_restart(target) {
                 None => Kickstart::NoJob,
                 Some(false) => Kickstart::Current,
-                Some(true) if launchctl(&["kickstart", "-k", target.as_str()]) => {
-                    Kickstart::Restarted
-                }
+                Some(true) if launchctl(&["kickstart", "-k", target.as_str()]) => Kickstart::Restarted,
                 Some(true) => Kickstart::Failed,
             };
             (target.clone(), outcome)
@@ -300,11 +274,7 @@ pub fn job_pid(print: &str) -> Option<i32> {
 /// executable): a job left from before an update, whose copy is gone (realtimex-link#13). Its
 /// process's path (proc_pidpath) is then the removed copy's, or unknown. A job that isn't running
 /// isn't stale: launchd starts it from the plist, that is from the current copy.
-pub fn job_is_stale(
-    print: &str,
-    path_of: impl FnOnce(i32) -> Option<String>,
-    program: &str,
-) -> bool {
+pub fn job_is_stale(print: &str, path_of: impl FnOnce(i32) -> Option<String>, program: &str) -> bool {
     job_pid(print).is_some_and(|pid| path_of(pid).as_deref() != Some(program))
 }
 
@@ -314,9 +284,7 @@ pub fn job_is_stale(
 #[cfg(unix)]
 pub fn file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path)
-        .ok()
-        .map(|meta| (meta.dev(), meta.ino()))
+    std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
 /// Whether the executable a bridge started from is no longer the one at its path: another file
@@ -423,22 +391,10 @@ mod tests {
         assert_eq!(
             outcomes,
             [
-                (
-                    "gui/501/ai.realtimex.link.session".to_string(),
-                    Kickstart::Restarted
-                ),
-                (
-                    "gui/502/ai.realtimex.link.session".to_string(),
-                    Kickstart::Failed
-                ),
-                (
-                    "gui/503/ai.realtimex.link.session".to_string(),
-                    Kickstart::Current
-                ),
-                (
-                    "loginwindow/ai.realtimex.link.session".to_string(),
-                    Kickstart::NoJob
-                ),
+                ("gui/501/ai.realtimex.link.session".to_string(), Kickstart::Restarted),
+                ("gui/502/ai.realtimex.link.session".to_string(), Kickstart::Failed),
+                ("gui/503/ai.realtimex.link.session".to_string(), Kickstart::Current),
+                ("loginwindow/ai.realtimex.link.session".to_string(), Kickstart::NoJob),
             ]
         );
     }
@@ -449,11 +405,7 @@ mod tests {
         let print = "gui/501/ai.realtimex.link.session = {\n\tactive count = 1\n\tstate = running\n\tpid = 10129\n}";
         assert_eq!(job_pid(print), Some(10129));
         // The current copy: left alone.
-        assert!(!job_is_stale(
-            print,
-            |pid| (pid == 10129).then(|| program.clone()),
-            &program
-        ));
+        assert!(!job_is_stale(print, |pid| (pid == 10129).then(|| program.clone()), &program));
         // QA of #13: the old copy moved to staging and removed, or no path at all.
         let old = "/Library/Application Support/RealTimeX Link/staging/0b1c/old.app/Contents/MacOS/rtx-link";
         assert!(job_is_stale(print, |_| Some(old.to_string()), &program));
@@ -477,18 +429,9 @@ mod tests {
 
         assert_eq!(after_unanswered(true, 1), AfterClose::ExecutableReplaced);
         assert_eq!(after_unanswered(false, 1), AfterClose::Retry);
-        assert_eq!(
-            after_unanswered(false, UNANSWERED_LIMIT - 1),
-            AfterClose::Retry
-        );
-        assert_eq!(
-            after_unanswered(false, UNANSWERED_LIMIT),
-            AfterClose::TooManyCloses
-        );
-        assert_eq!(
-            after_unanswered(true, UNANSWERED_LIMIT),
-            AfterClose::ExecutableReplaced
-        );
+        assert_eq!(after_unanswered(false, UNANSWERED_LIMIT - 1), AfterClose::Retry);
+        assert_eq!(after_unanswered(false, UNANSWERED_LIMIT), AfterClose::TooManyCloses);
+        assert_eq!(after_unanswered(true, UNANSWERED_LIMIT), AfterClose::ExecutableReplaced);
     }
 
     #[cfg(unix)]
@@ -512,10 +455,7 @@ mod tests {
     #[test]
     fn repeated_failures_are_logged_less_and_less() {
         let logged: Vec<u32> = (1..=2000).filter(|&n| log_attempt(n)).collect();
-        assert_eq!(
-            logged,
-            [1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1000, 1024, 2000]
-        );
+        assert_eq!(logged, [1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1000, 1024, 2000]);
     }
 
     #[test]
@@ -555,10 +495,7 @@ mod tests {
         let running = Some("x = {\n\tstate = running\n\tpid = 25678\n}");
         // Review of !13: still starting at the deadline is not a success.
         assert_eq!(wait_over(&[starting], 40), (Startup::TimedOut, 39));
-        assert_eq!(
-            wait_over(&[starting, starting, running], 40),
-            (Startup::Running, 2)
-        );
+        assert_eq!(wait_over(&[starting, starting, running], 40), (Startup::Running, 2));
         // QA's F1: launchd removes it after it was starting.
         assert_eq!(wait_over(&[starting, None], 40), (Startup::Refused, 1));
         assert_eq!(wait_over(&[running], 40), (Startup::Running, 0));
@@ -567,32 +504,20 @@ mod tests {
     #[test]
     fn a_job_login_items_refused_is_gone_and_only_a_running_one_started() {
         assert_eq!(job_started(None), Some(false));
-        assert_eq!(
-            job_started(Some("gui/501/x = {\n\tstate = running\n\tpid = 647\n}")),
-            Some(true)
-        );
-        assert_eq!(
-            job_started(Some("gui/501/x = {\n\tstate = xpcproxy\n\tpid = 25678\n}")),
-            None
-        );
+        assert_eq!(job_started(Some("gui/501/x = {\n\tstate = running\n\tpid = 647\n}")), Some(true));
+        assert_eq!(job_started(Some("gui/501/x = {\n\tstate = xpcproxy\n\tpid = 25678\n}")), None);
     }
 
     #[test]
     fn only_the_login_windows_own_ui_routes_input_to_the_job() {
-        assert!(login_ui(
-            "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
-        ));
+        assert!(login_ui("/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"));
         assert!(login_ui(
             "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
         ));
         // By path, not name: a copy elsewhere doesn't count.
         assert!(!login_ui("/tmp/loginwindow"));
-        assert!(!login_ui(
-            "/Users/a/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
-        ));
-        assert!(!login_ui(
-            "/Applications/Terminal.app/Contents/MacOS/Terminal"
-        ));
+        assert!(!login_ui("/Users/a/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"));
+        assert!(!login_ui("/Applications/Terminal.app/Contents/MacOS/Terminal"));
     }
 
     #[test]
@@ -653,17 +578,10 @@ mod tests {
 
     /// Run the watcher with `presence(elapsed)` as /Applications' version; what it returned, when,
     /// and whether it stopped the daemon.
-    fn run(
-        presence: impl Fn(Duration) -> Option<&'static str>,
-        exits_at: Option<Duration>,
-    ) -> (Watched, Duration, bool) {
+    fn run(presence: impl Fn(Duration) -> Option<&'static str>, exits_at: Option<Duration>) -> (Watched, Duration, bool) {
         let start = std::time::Instant::now();
         let elapsed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
-        let mut daemon = Fake {
-            stopped: false,
-            exits_at,
-            elapsed: elapsed.clone(),
-        };
+        let mut daemon = Fake { stopped: false, exits_at, elapsed: elapsed.clone() };
         let (a, b, c) = (elapsed.clone(), elapsed.clone(), elapsed.clone());
         let watched = watch(
             &mut daemon,
@@ -680,25 +598,21 @@ mod tests {
     #[test]
     fn a_healthy_daemon_whose_app_was_removed_is_turned_off_after_ten_minutes() {
         // Review of !13: the daemon never exits, the bundle goes at 1 min and doesn't come back.
-        let (watched, at, stopped) =
-            run(|t| (t < Duration::from_secs(60)).then_some("0.3.1"), None);
+        let (watched, at, stopped) = run(|t| (t < Duration::from_secs(60)).then_some("0.3.1"), None);
         assert_eq!(watched, Watched::Uninstalled);
         assert!(stopped);
         assert!(at >= Duration::from_secs(60) + UNINSTALLED_AFTER, "{at:?}");
-        assert!(
-            at < Duration::from_secs(60) + UNINSTALLED_AFTER + Duration::from_secs(30),
-            "{at:?}"
-        );
+        assert!(at < Duration::from_secs(60) + UNINSTALLED_AFTER + Duration::from_secs(30), "{at:?}");
     }
 
     #[test]
     fn an_updates_short_gap_only_waits_and_a_new_version_restarts() {
         // Missing for 2 minutes (the move), back as the same version: still running at 20 min.
-        let gap = |t: Duration| !(Duration::from_secs(60)..Duration::from_secs(180)).contains(&t);
-        let (watched, at, stopped) = run(
-            move |t| gap(t).then_some("0.3.1"),
-            Some(Duration::from_secs(20 * 60)),
-        );
+        let gap = |t: Duration| {
+            !(Duration::from_secs(60)..Duration::from_secs(180)).contains(&t)
+        };
+        let (watched, at, stopped) =
+            run(move |t| gap(t).then_some("0.3.1"), Some(Duration::from_secs(20 * 60)));
         assert_eq!((watched, stopped), (Watched::Exited, false));
         assert!(at >= Duration::from_secs(20 * 60));
         // Back as another version: restarted at the first tick that sees it.
@@ -740,17 +654,8 @@ mod tests {
         assert_eq!(Session::of(501, false, 501), Session::Owner);
         assert_eq!(Session::of(502, false, 501), Session::Other);
         for op in [
-            "start",
-            "screenshot",
-            "move",
-            "button",
-            "keysym",
-            "key",
-            "scroll",
-            "paste_text",
-            "peer_offer",
-            "displays",
-            "peer_display",
+            "start", "screenshot", "move", "button", "keysym", "key", "scroll", "paste_text",
+            "peer_offer", "displays", "peer_display",
         ] {
             assert_eq!(bridge_allows(Session::LoginWindow, op), Ok(()), "{op}");
         }

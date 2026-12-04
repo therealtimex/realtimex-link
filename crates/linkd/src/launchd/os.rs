@@ -23,13 +23,7 @@ pub fn user(uid: u32) -> Option<User> {
     let mut found: *mut libc::passwd = std::ptr::null_mut();
     // SAFETY: getpwuid_r fills `entry` with pointers into `buffer`, which outlives their use.
     let status = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut entry,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut found,
-        )
+        libc::getpwuid_r(uid, &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found)
     };
     if status != 0 || found.is_null() {
         return None;
@@ -56,12 +50,7 @@ pub fn groups_of(user: &User) -> Vec<libc::gid_t> {
     let mut count = groups.len() as libc::c_int;
     // SAFETY: `count` is the buffer's length; getgrouplist writes at most that many.
     let status = unsafe {
-        libc::getgrouplist(
-            name.as_ptr(),
-            user.gid as libc::c_int,
-            groups.as_mut_ptr(),
-            &mut count,
-        )
+        libc::getgrouplist(name.as_ptr(), user.gid as libc::c_int, groups.as_mut_ptr(), &mut count)
     };
     if status < 0 {
         return vec![user.gid];
@@ -78,11 +67,7 @@ pub fn groups_of(user: &User) -> Vec<libc::gid_t> {
 extern "C" {
     fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> libc::c_int;
     fn mbr_gid_to_uuid(gid: libc::gid_t, uuid: *mut u8) -> libc::c_int;
-    fn mbr_check_membership(
-        user: *const u8,
-        group: *const u8,
-        member: *mut libc::c_int,
-    ) -> libc::c_int;
+    fn mbr_check_membership(user: *const u8, group: *const u8, member: *mut libc::c_int) -> libc::c_int;
 }
 
 /// Whether `uid` is an administrator of this Mac (the `admin` group, nested groups included).
@@ -136,13 +121,7 @@ pub fn peer(socket: RawFd) -> io::Result<Peer> {
     let mut length = token.len() as libc::socklen_t;
     // SAFETY: the buffer's size is passed.
     let status = unsafe {
-        libc::getsockopt(
-            socket,
-            SOL_LOCAL,
-            LOCAL_PEERTOKEN,
-            token.as_mut_ptr().cast(),
-            &mut length,
-        )
+        libc::getsockopt(socket, SOL_LOCAL, LOCAL_PEERTOKEN, token.as_mut_ptr().cast(), &mut length)
     };
     if status != 0 || length as usize != token.len() {
         return Err(io::Error::last_os_error());
@@ -203,13 +182,8 @@ pub fn recv_with_fd(socket: RawFd) -> io::Result<Option<(Option<OwnedFd>, Vec<u8
             return Ok(None);
         }
         let cmsg = libc::CMSG_FIRSTHDR(&header);
-        let fd = if !cmsg.is_null()
-            && (*cmsg).cmsg_level == libc::SOL_SOCKET
-            && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-        {
-            let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(
-                libc::CMSG_DATA(cmsg).cast::<RawFd>(),
-            ));
+        let fd = if !cmsg.is_null() && (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+            let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>()));
             set_cloexec(fd.as_raw_fd(), true)?;
             Some(fd)
         } else {
@@ -227,11 +201,7 @@ pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
-        let flags = if on {
-            flags | libc::FD_CLOEXEC
-        } else {
-            flags & !libc::FD_CLOEXEC
-        };
+        let flags = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
         if libc::fcntl(fd, libc::F_SETFD, flags) < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -247,9 +217,7 @@ pub fn root_dir(dir: &Path, mode: u32) -> io::Result<()> {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
             return Ok(());
         }
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-            std::fs::remove_dir_all(dir)?
-        }
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => std::fs::remove_dir_all(dir)?,
         Ok(_) => std::fs::remove_file(dir)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -315,10 +283,7 @@ pub fn launchctl_print(target: &str) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// The users with a GUI session now: each Aqua session has its own loginwindow, running as the
@@ -328,18 +293,12 @@ pub fn gui_users() -> Vec<u32> {
         .args(["-axo", "uid=,comm="])
         .stderr(std::process::Stdio::null())
         .output();
-    let Ok(output) = output else {
-        return Vec::new();
-    };
+    let Ok(output) = output else { return Vec::new() };
     let mut users: Vec<u32> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
             let (uid, command) = line.trim().split_once(char::is_whitespace)?;
-            command
-                .trim()
-                .ends_with("/loginwindow")
-                .then(|| uid.parse().ok())
-                .flatten()
+            command.trim().ends_with("/loginwindow").then(|| uid.parse().ok()).flatten()
         })
         .filter(|&uid| uid != 0)
         .collect();
@@ -352,8 +311,7 @@ pub fn gui_users() -> Vec<u32> {
 pub fn process_path(pid: i32) -> Option<String> {
     let mut buffer = [0u8; 4 * 1024];
     // SAFETY: the buffer's size is passed (PROC_PIDPATHINFO_MAXSIZE).
-    let length =
-        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
     (length > 0).then(|| String::from_utf8_lossy(&buffer[..length as usize]).into_owned())
 }
 

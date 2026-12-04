@@ -29,31 +29,13 @@ pub enum MouseKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A key, with its character codes (Addendum 4) and the modifier mask it goes with.
-    Key {
-        code: u16,
-        char_code: u16,
-        orig_char_code: u16,
-        down: bool,
-        flags: u32,
-    },
+    Key { code: u16, char_code: u16, orig_char_code: u16, down: bool, flags: u32 },
     /// The held modifiers changed (`code`: the modifier key that did it): posted as
     /// NX_FLAGSCHANGED with kIOHIDSetGlobalEventFlags.
-    Flags {
-        code: u16,
-        mask: u32,
-    },
+    Flags { code: u16, mask: u32 },
     /// In global display points; `button` 0 left, 1 right, 2 middle.
-    Mouse {
-        x: i32,
-        y: i32,
-        kind: MouseKind,
-        button: u8,
-        click_state: u8,
-    },
-    Scroll {
-        dy: i16,
-        dx: i16,
-    },
+    Mouse { x: i32, y: i32, kind: MouseKind, button: u8, click_state: u8 },
+    Scroll { dy: i16, dx: i16 },
     /// Let go of every key and button, and clear the global flags.
     Release,
 }
@@ -69,13 +51,7 @@ impl Event {
         let mut out = [0u8; SIZE];
         out[0] = VERSION;
         match self {
-            Event::Key {
-                code,
-                char_code,
-                orig_char_code,
-                down,
-                flags,
-            } => {
+            Event::Key { code, char_code, orig_char_code, down, flags } => {
                 out[1] = KEY;
                 out[2..4].copy_from_slice(&code.to_le_bytes());
                 out[4..6].copy_from_slice(&char_code.to_le_bytes());
@@ -88,13 +64,7 @@ impl Event {
                 out[2..4].copy_from_slice(&code.to_le_bytes());
                 out[12..16].copy_from_slice(&mask.to_le_bytes());
             }
-            Event::Mouse {
-                x,
-                y,
-                kind,
-                button,
-                click_state,
-            } => {
+            Event::Mouse { x, y, kind, button, click_state } => {
                 out[1] = MOUSE;
                 out[2] = match kind {
                     MouseKind::Move => 0,
@@ -161,13 +131,7 @@ impl Event {
                 if bytes[3] > 2 || bytes[4] > 3 {
                     return None;
                 }
-                Event::Mouse {
-                    x: i32_at(8),
-                    y: i32_at(12),
-                    kind,
-                    button: bytes[3],
-                    click_state: bytes[4],
-                }
+                Event::Mouse { x: i32_at(8), y: i32_at(12), kind, button: bytes[3], click_state: bytes[4] }
             }
             SCROLL => {
                 let (dy, dx) = (i16_at(2), i16_at(4));
@@ -190,24 +154,9 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         for event in [
-            Event::Key {
-                code: 0x24,
-                char_code: 0x0d,
-                orig_char_code: 0x0d,
-                down: true,
-                flags: 0x0002_0002,
-            },
-            Event::Flags {
-                code: 0x37,
-                mask: 0x0010_0008,
-            },
-            Event::Mouse {
-                x: 640,
-                y: -12,
-                kind: MouseKind::Drag,
-                button: 0,
-                click_state: 2,
-            },
+            Event::Key { code: 0x24, char_code: 0x0d, orig_char_code: 0x0d, down: true, flags: 0x0002_0002 },
+            Event::Flags { code: 0x37, mask: 0x0010_0008 },
+            Event::Mouse { x: 640, y: -12, kind: MouseKind::Drag, button: 0, click_state: 2 },
             Event::Scroll { dy: -3, dx: 1 },
             Event::Release,
         ] {
@@ -217,14 +166,7 @@ mod tests {
 
     #[test]
     fn anything_else_is_refused() {
-        let key = Event::Key {
-            code: 0,
-            char_code: 97,
-            orig_char_code: 97,
-            down: true,
-            flags: 0,
-        }
-        .encode();
+        let key = Event::Key { code: 0, char_code: 97, orig_char_code: 97, down: true, flags: 0 }.encode();
         assert!(Event::decode(&key[..SIZE - 1]).is_none());
         let mut version = key;
         version[0] = 2;
@@ -238,14 +180,7 @@ mod tests {
         let mut flags = key;
         flags[12..16].copy_from_slice(&0x0100_0000u32.to_le_bytes());
         assert!(Event::decode(&flags).is_none());
-        let mut button = Event::Mouse {
-            x: 0,
-            y: 0,
-            kind: MouseKind::Down,
-            button: 0,
-            click_state: 1,
-        }
-        .encode();
+        let mut button = Event::Mouse { x: 0, y: 0, kind: MouseKind::Down, button: 0, click_state: 1 }.encode();
         button[3] = 7;
         assert!(Event::decode(&button).is_none());
         let scroll = Event::Scroll { dy: 0, dx: 0 }.encode();

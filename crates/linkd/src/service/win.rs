@@ -74,7 +74,8 @@ pub struct SERVICE_STATUS {
     pub dwWaitHint: u32,
 }
 
-pub type HandlerEx = Option<unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32>;
+pub type HandlerEx =
+    Option<unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32>;
 
 #[repr(C)]
 pub struct SECURITY_ATTRIBUTES {
@@ -144,7 +145,8 @@ extern "system" {
     pub fn SetServiceStatus(handle: HANDLE, status: *const SERVICE_STATUS) -> BOOL;
     pub fn ImpersonateNamedPipeClient(pipe: HANDLE) -> BOOL;
     pub fn RevertToSelf() -> BOOL;
-    pub fn OpenThreadToken(thread: HANDLE, access: u32, as_self: BOOL, token: *mut HANDLE) -> BOOL;
+    pub fn OpenThreadToken(thread: HANDLE, access: u32, as_self: BOOL, token: *mut HANDLE)
+        -> BOOL;
     pub fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
     pub fn GetTokenInformation(
         token: HANDLE,
@@ -461,11 +463,7 @@ pub fn hklm_string(subkey: &str, value: &str) -> Option<String> {
     let source = wide(&raw);
     let mut expanded = vec![0u16; 1024];
     let written = unsafe {
-        ExpandEnvironmentStringsW(
-            source.as_ptr(),
-            expanded.as_mut_ptr(),
-            expanded.len() as u32,
-        )
+        ExpandEnvironmentStringsW(source.as_ptr(), expanded.as_mut_ptr(), expanded.len() as u32)
     };
     if written == 0 || written as usize > expanded.len() {
         return Some(raw);
@@ -491,11 +489,7 @@ pub fn account_is_admin(sid: &str) -> Option<bool> {
     let admins = Sid::parse("S-1-5-32-544")?;
     // The group's name is localised ("Administratoren"): compare with the one Windows gives.
     let admins_name = account_name(admins.as_ptr())?;
-    let admins_name = admins_name
-        .rsplit('\\')
-        .next()
-        .unwrap_or(&admins_name)
-        .to_lowercase();
+    let admins_name = admins_name.rsplit('\\').next().unwrap_or(&admins_name).to_lowercase();
     let mut buffer: *mut u8 = std::ptr::null_mut();
     let (mut read, mut total) = (0u32, 0u32);
     let status = unsafe {
@@ -648,11 +642,8 @@ pub fn is_trusted(path: &std::path::Path) -> bool {
         return false;
     }
     let name = wide(&path.to_string_lossy());
-    let (mut owner, mut dacl, mut descriptor): (PSID, *mut c_void, *mut c_void) = (
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    );
+    let (mut owner, mut dacl, mut descriptor): (PSID, *mut c_void, *mut c_void) =
+        (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
     let status = unsafe {
         GetNamedSecurityInfoW(
             name.as_ptr(),
@@ -695,9 +686,7 @@ pub fn is_trusted(path: &std::path::Path) -> bool {
             }
             let mask = unsafe { *(ace.cast::<u8>().add(4).cast::<u32>()) };
             let sid = unsafe { ace.cast::<u8>().add(8) } as PSID;
-            if mask & WRITE_RIGHTS != 0
-                && !sid_text(sid).is_some_and(|s| TRUSTED_SIDS.contains(&s.as_str()))
-            {
+            if mask & WRITE_RIGHTS != 0 && !sid_text(sid).is_some_and(|s| TRUSTED_SIDS.contains(&s.as_str())) {
                 return Some(false);
             }
         }
@@ -726,10 +715,7 @@ const AUTHORISING: [&str; 2] = ["unattended.json", "unattended.json.new"];
 /// from `updates` (Review of !12). [`sweep_stale`] removes what is no longer used.
 pub fn secure_tree(dir: &std::path::Path, scratch: &[&str]) -> std::io::Result<Trust> {
     if is_reparse(dir) {
-        return Err(std::io::Error::other(format!(
-            "{} is a link",
-            dir.display()
-        )));
+        return Err(std::io::Error::other(format!("{} is a link", dir.display())));
     }
     // Decided before anything changes: repairing the permissions must not bless what someone
     // else left in the folder (Review of !12).
@@ -784,9 +770,7 @@ pub fn secure_tree(dir: &std::path::Path, scratch: &[&str]) -> std::io::Result<T
 /// of a service that has since stopped. Best effort: what is in use stays.
 pub fn sweep_stale(dir: &std::path::Path, scratch: &[&str], age: std::time::Duration) {
     for name in scratch {
-        let Ok(entries) = std::fs::read_dir(dir.join(name)) else {
-            continue;
-        };
+        let Ok(entries) = std::fs::read_dir(dir.join(name)) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
             let stale = entry
@@ -861,19 +845,13 @@ pub const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// through a junction or link.
 pub fn protect_dir(path: &std::path::Path) -> std::io::Result<()> {
     if is_reparse(path) {
-        return Err(std::io::Error::other(format!(
-            "{} is a link",
-            path.display()
-        )));
+        return Err(std::io::Error::other(format!("{} is a link", path.display())));
     }
     match create_protected_dir(path, None) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if !path.is_dir() {
-                return Err(std::io::Error::other(format!(
-                    "{} isn't a folder",
-                    path.display()
-                )));
+                return Err(std::io::Error::other(format!("{} isn't a folder", path.display())));
             }
             set_security(path, Some(PRIVATE_DIR_SDDL))
         }
@@ -906,8 +884,5 @@ pub fn is_link(path: &std::path::Path) -> bool {
         return true;
     }
     unsafe { FindClose(find) };
-    matches!(
-        data.dwReserved0,
-        IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK
-    )
+    matches!(data.dwReserved0, IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK)
 }

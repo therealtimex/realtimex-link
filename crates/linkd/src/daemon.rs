@@ -163,16 +163,10 @@ mod tests {
         fs::write(dir.path().join(TOKEN_FILE), "").unwrap();
         let first = rotate_token(dir.path()).unwrap();
         assert_eq!(first.len(), 64);
-        assert_eq!(
-            fs::read_to_string(dir.path().join(TOKEN_FILE)).unwrap(),
-            first
-        );
+        assert_eq!(fs::read_to_string(dir.path().join(TOKEN_FILE)).unwrap(), first);
         let second = rotate_token(dir.path()).unwrap();
         assert_ne!(first, second);
-        assert_eq!(
-            fs::read_to_string(dir.path().join(TOKEN_FILE)).unwrap(),
-            second
-        );
+        assert_eq!(fs::read_to_string(dir.path().join(TOKEN_FILE)).unwrap(), second);
         // No temporary file is left behind.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         #[cfg(unix)]

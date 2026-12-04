@@ -54,19 +54,14 @@ pub fn state(dir: Option<&Path>) -> (String, Value) {
 }
 
 fn state_of(file: Option<&Value>) -> (String, Value) {
-    let Some(file) = file.filter(|file| file.get("schema").and_then(Value::as_u64) == Some(1))
-    else {
+    let Some(file) = file.filter(|file| file.get("schema").and_then(Value::as_u64) == Some(1)) else {
         return ("watching".to_string(), Value::Null);
     };
     let state = match file.get("state").and_then(Value::as_str) {
         Some("stopped") => "stopped",
         _ => "watching",
     };
-    let last = file
-        .get("last")
-        .filter(|last| last.is_object())
-        .cloned()
-        .unwrap_or(Value::Null);
+    let last = file.get("last").filter(|last| last.is_object()).cloned().unwrap_or(Value::Null);
     (state.to_string(), last)
 }
 
@@ -112,10 +107,7 @@ mod tests {
     #[test]
     fn the_watchers_state_is_read_from_the_data_folder() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            state(Some(dir.path())),
-            ("watching".to_string(), Value::Null)
-        );
+        assert_eq!(state(Some(dir.path())), ("watching".to_string(), Value::Null));
         assert_eq!(state(None), ("watching".to_string(), Value::Null));
         let last = json!({ "at": "2026-11-10T03:00:00Z", "pid": 4242, "decision": "stopped", "reason": "4 unannounced exits in 10 min" });
         std::fs::write(
@@ -125,11 +117,7 @@ mod tests {
         .unwrap();
         assert_eq!(state(Some(dir.path())), ("stopped".to_string(), last));
         // Another schema, or not JSON: as if there were none.
-        std::fs::write(
-            dir.path().join(STATE_FILE),
-            r#"{"schema":2,"state":"stopped"}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.path().join(STATE_FILE), r#"{"schema":2,"state":"stopped"}"#).unwrap();
         assert_eq!(state(Some(dir.path())).0, "watching");
         std::fs::write(dir.path().join(STATE_FILE), "not json").unwrap();
         assert_eq!(state(Some(dir.path())).0, "watching");

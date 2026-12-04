@@ -87,8 +87,7 @@ pub fn apply(args: &[String]) -> Result<()> {
     let uid: u32 = value("--owner-uid")
         .and_then(|uid| uid.parse().ok())
         .ok_or_else(|| anyhow!("--owner-uid is required"))?;
-    let data_dir =
-        PathBuf::from(value("--data-dir").ok_or_else(|| anyhow!("--data-dir is required"))?);
+    let data_dir = PathBuf::from(value("--data-dir").ok_or_else(|| anyhow!("--data-dir is required"))?);
     let owner = os::user(uid).ok_or_else(|| anyhow!("no user {uid}"))?;
     if uid == 0 {
         bail!("root can't own this");
@@ -97,14 +96,9 @@ pub fn apply(args: &[String]) -> Result<()> {
     //    path (C5).
     let standard = super::policy::standard_folder(&owner.home);
     if data_dir != standard || !owned_without_links(&standard, uid) {
-        bail!(
-            "{} isn't {}'s own RealTimeX Link folder",
-            data_dir.display(),
-            owner.name
-        );
+        bail!("{} isn't {}'s own RealTimeX Link folder", data_dir.display(), owner.name);
     }
-    let team =
-        super::sign::own_team().ok_or_else(|| anyhow!("this RealTimeX Link isn't signed"))?;
+    let team = super::sign::own_team().ok_or_else(|| anyhow!("this RealTimeX Link isn't signed"))?;
     // Another owner's supervisor first (another admin turning it on for themselves replaces it).
     let _ = os::launchctl(&["bootout", &format!("system/{SERVICE_LABEL}")]);
     // 2. Copy and verify.
@@ -117,20 +111,11 @@ pub fn apply(args: &[String]) -> Result<()> {
         data_dir: standard,
         ..Config::default()
     };
-    os::write_root_file(
-        &Path::new(MACOS_MACHINE_DIR).join(CONFIG_FILE),
-        &serde_json::to_vec_pretty(&config)?,
-    )?;
+    os::write_root_file(&Path::new(MACOS_MACHINE_DIR).join(CONFIG_FILE), &serde_json::to_vec_pretty(&config)?)?;
     // 4. The plists.
     let program = plist::root_program();
-    os::write_root_file(
-        Path::new(SERVICE_PLIST),
-        plist::service(&program).as_bytes(),
-    )?;
-    os::write_root_file(
-        Path::new(SESSION_PLIST),
-        plist::session(&program).as_bytes(),
-    )?;
+    os::write_root_file(Path::new(SERVICE_PLIST), plist::service(&program).as_bytes())?;
+    os::write_root_file(Path::new(SESSION_PLIST), plist::session(&program).as_bytes())?;
     // 5–6. Load them: the supervisor now, the session job in every GUI session there is (the
     //      login window loads it the next time it shows).
     if !os::launchctl(&["bootstrap", "system", SERVICE_PLIST]) {
@@ -220,10 +205,7 @@ pub fn remove_everything() {
 pub fn write_off() -> Result<()> {
     let dir = Path::new(MACOS_MACHINE_DIR);
     os::root_dir(dir, 0o755)?;
-    os::write_root_file(
-        &dir.join(CONFIG_FILE),
-        &serde_json::to_vec_pretty(&Config::default())?,
-    )?;
+    os::write_root_file(&dir.join(CONFIG_FILE), &serde_json::to_vec_pretty(&Config::default())?)?;
     Ok(())
 }
 

@@ -268,14 +268,7 @@ impl Audit {
     }
 
     /// Record a row of `kind` for `who`, now.
-    pub fn note(
-        &self,
-        who: Who,
-        kind: &'static str,
-        outcome: Outcome,
-        code: Option<&str>,
-        detail: Value,
-    ) {
+    pub fn note(&self, who: Who, kind: &'static str, outcome: Outcome, code: Option<&str>, detail: Value) {
         self.record(Entry {
             at: now_ms(),
             who,
@@ -287,13 +280,7 @@ impl Audit {
     }
 
     /// Record the outcome of a request: ok, or the error's code and whether it was refused.
-    pub fn outcome<T>(
-        &self,
-        who: Who,
-        kind: &'static str,
-        result: &Result<T, ApiError>,
-        detail: Value,
-    ) {
+    pub fn outcome<T>(&self, who: Who, kind: &'static str, result: &Result<T, ApiError>, detail: Value) {
         match result {
             Ok(_) => self.note(who, kind, Outcome::Ok, None, detail),
             Err(error) => self.note(
@@ -309,10 +296,7 @@ impl Audit {
     /// An accessibility read (apps, snapshot, find, get, a reading batch) of `window` in `app`:
     /// one row per client and window per minute, with how many reads it covers.
     pub fn ax_read(&self, who: Who, window: &str, app: Option<&str>) {
-        let key = (
-            who.client_id.clone().unwrap_or_default(),
-            window.to_string(),
-        );
+        let key = (who.client_id.clone().unwrap_or_default(), window.to_string());
         let now = now_ms();
         let finished = {
             let mut reads = lock(&self.inner.reads);
@@ -469,7 +453,9 @@ fn save(inner: &Inner, rows: &[AuditRow]) {
         return;
     }
     if inner.store.audit_insert(rows).is_err() {
-        inner.dropped.fetch_add(rows.len() as u64, Ordering::SeqCst);
+        inner
+            .dropped
+            .fetch_add(rows.len() as u64, Ordering::SeqCst);
     }
 }
 
@@ -641,10 +627,7 @@ pub fn clean_detail(kind: &str, detail: &Value) -> Value {
         "connect" => {
             put(
                 "admittedBy",
-                one_of(
-                    get("admittedBy"),
-                    &["password", "request", "account", "client-key"],
-                ),
+                one_of(get("admittedBy"), &["password", "request", "account", "client-key"]),
             );
             put("permission", permission(get("permission")));
         }
@@ -666,10 +649,7 @@ pub fn clean_detail(kind: &str, detail: &Value) -> Value {
         "focus" => put("app", short(get("app"), MAX_APP)),
         "wait" => {
             put("display", short(get("display"), MAX_SHORT));
-            put(
-                "changed",
-                get("changed").and_then(Value::as_bool).map(Value::Bool),
-            );
+            put("changed", get("changed").and_then(Value::as_bool).map(Value::Bool));
         }
         "clipboard" => {
             put("direction", one_of(get("direction"), &["read", "write"]));
@@ -684,10 +664,7 @@ pub fn clean_detail(kind: &str, detail: &Value) -> Value {
             put("op", op);
             put(
                 "direction",
-                one_of(
-                    get("direction"),
-                    &["to-this-computer", "from-this-computer"],
-                ),
+                one_of(get("direction"), &["to-this-computer", "from-this-computer"]),
             );
             // A listing keeps a count only (Addendum 1 D2).
             if !listing {
@@ -970,12 +947,7 @@ mod tests {
 
     fn all(audit: &Audit) -> Vec<Value> {
         audit.flush();
-        audit
-            .page(&Query {
-                limit: 200,
-                ..Query::default()
-            })
-            .unwrap()["entries"]
+        audit.page(&Query { limit: 200, ..Query::default() }).unwrap()["entries"]
             .as_array()
             .unwrap()
             .clone()
@@ -992,9 +964,7 @@ mod tests {
         let fields = match kind {
             "connect" => json!({ "admittedBy": "password", "permission": "control" }),
             "access" => json!({ "change": "permission", "permission": "view" }),
-            "view" => {
-                json!({ "display": "1", "durationMs": 1260000, "input": { "click": 3, "text": SECRETS[0] } })
-            }
+            "view" => json!({ "display": "1", "durationMs": 1260000, "input": { "click": 3, "text": SECRETS[0] } }),
             "screenshot" | "windows" => json!({ "display": "1" }),
             "actions" => actions_detail(
                 Some(&json!([
@@ -1009,14 +979,10 @@ mod tests {
             "focus" => json!({ "app": "notepad.exe" }),
             "wait" => json!({ "display": "1", "changed": true }),
             "clipboard" => json!({ "direction": "read", "kind": "text" }),
-            "transfer" => {
-                json!({ "op": "get", "direction": "from-this-computer", "folder": "Downloads",
-                "files": ["/Users/me/Downloads/Q3.xlsx", "C:\\Users\\me\\a.pdf"], "count": 2, "bytes": 1480000 })
-            }
+            "transfer" => json!({ "op": "get", "direction": "from-this-computer", "folder": "Downloads",
+                "files": ["/Users/me/Downloads/Q3.xlsx", "C:\\Users\\me\\a.pdf"], "count": 2, "bytes": 1480000 }),
             "ax-read" => json!({ "app": "com.apple.calculator", "count": 3 }),
-            "ax-act" => {
-                json!({ "app": "EXCEL.EXE", "action": "set-value", "role": "text field", "via": "set-value" })
-            }
+            "ax-act" => json!({ "app": "EXCEL.EXE", "action": "set-value", "role": "text field", "via": "set-value" }),
             "audit-cleared" => json!({ "rows": 12 }),
             _ => json!({}),
         };
@@ -1035,20 +1001,16 @@ mod tests {
         }
         let entries = all(&audit);
         assert_eq!(entries.len(), KINDS.len());
-        let detail =
-            |kind: &str| entries.iter().find(|e| e["kind"] == kind).unwrap()["detail"].clone();
-        assert_eq!(
-            detail("connect"),
-            json!({ "admittedBy": "password", "permission": "control" })
-        );
-        assert_eq!(
-            detail("access"),
-            json!({ "change": "permission", "permission": "view" })
-        );
-        assert_eq!(
-            detail("view"),
-            json!({ "display": "1", "durationMs": 1260000, "input": { "click": 3 } })
-        );
+        let detail = |kind: &str| {
+            entries
+                .iter()
+                .find(|e| e["kind"] == kind)
+                .unwrap()["detail"]
+                .clone()
+        };
+        assert_eq!(detail("connect"), json!({ "admittedBy": "password", "permission": "control" }));
+        assert_eq!(detail("access"), json!({ "change": "permission", "permission": "view" }));
+        assert_eq!(detail("view"), json!({ "display": "1", "durationMs": 1260000, "input": { "click": 3 } }));
         assert_eq!(detail("screenshot"), json!({ "display": "1" }));
         assert_eq!(
             detail("actions"),
@@ -1056,19 +1018,13 @@ mod tests {
         );
         assert_eq!(detail("focus"), json!({ "app": "notepad.exe" }));
         assert_eq!(detail("wait"), json!({ "display": "1", "changed": true }));
-        assert_eq!(
-            detail("clipboard"),
-            json!({ "direction": "read", "kind": "text" })
-        );
+        assert_eq!(detail("clipboard"), json!({ "direction": "read", "kind": "text" }));
         assert_eq!(
             detail("transfer"),
             json!({ "op": "get", "direction": "from-this-computer", "folder": "Downloads",
                 "files": ["Q3.xlsx", "a.pdf"], "count": 2, "bytes": 1480000 })
         );
-        assert_eq!(
-            detail("ax-read"),
-            json!({ "app": "com.apple.calculator", "count": 3 })
-        );
+        assert_eq!(detail("ax-read"), json!({ "app": "com.apple.calculator", "count": 3 }));
         assert_eq!(
             detail("ax-act"),
             json!({ "app": "EXCEL.EXE", "action": "set-value", "role": "text field", "via": "set-value" })
@@ -1092,13 +1048,7 @@ mod tests {
         let audit = Audit::start(store.clone());
         for kind in KINDS {
             audit.note(who(), *kind, Outcome::Ok, None, noisy(kind));
-            audit.note(
-                who(),
-                *kind,
-                Outcome::Refused,
-                Some("view-only"),
-                noisy(kind),
-            );
+            audit.note(who(), *kind, Outcome::Refused, Some("view-only"), noisy(kind));
         }
         audit.ax_read(who(), "w:1", Some("EXCEL.EXE"));
         audit.flush_reads(true);
@@ -1159,17 +1109,12 @@ mod tests {
             .unwrap(),
             &mut input,
         );
-        assert_eq!(
-            Value::Object(input),
-            json!({ "click": 1, "scroll": 1, "key": 2 })
-        );
+        assert_eq!(Value::Object(input), json!({ "click": 1, "scroll": 1, "key": 2 }));
     }
 
     #[test]
     fn a_long_detail_gives_up_file_names_first() {
-        let names: Vec<String> = (0..40)
-            .map(|i| format!("{i:03}-{}", "x".repeat(150)))
-            .collect();
+        let names: Vec<String> = (0..40).map(|i| format!("{i:03}-{}", "x".repeat(150))).collect();
         let detail = clean_detail(
             "transfer",
             &json!({ "op": "get", "files": names, "count": 40, "bytes": 5, "folder": "Downloads" }),
@@ -1177,19 +1122,14 @@ mod tests {
         assert!(detail.to_string().len() <= MAX_DETAIL);
         let files = detail["files"].as_array().unwrap();
         assert!(!files.is_empty() && files.len() < MAX_FILES);
-        assert!(files
-            .iter()
-            .all(|f| f.as_str().unwrap().chars().count() <= MAX_FILE_NAME));
+        assert!(files.iter().all(|f| f.as_str().unwrap().chars().count() <= MAX_FILE_NAME));
         assert_eq!(detail["count"], 40);
         // A listing keeps a count, no names.
         let listed = clean_detail(
             "transfer",
             &json!({ "op": "list", "files": ["a.txt"], "count": 1, "folder": "Documents" }),
         );
-        assert_eq!(
-            listed,
-            json!({ "op": "list", "count": 1, "folder": "Documents" })
-        );
+        assert_eq!(listed, json!({ "op": "list", "count": 1, "folder": "Documents" }));
     }
 
     #[test]
@@ -1203,66 +1143,30 @@ mod tests {
             }
             audit.note(who, "screenshot", Outcome::Ok, None, json!({}));
         }
-        audit.note(
-            Who::owner(Some(&json!({ "id": "c2", "name": "Lan" }))),
-            "access",
-            Outcome::Ok,
-            None,
-            json!({ "change": "blocked" }),
-        );
+        audit.note(Who::owner(Some(&json!({ "id": "c2", "name": "Lan" }))), "access", Outcome::Ok, None, json!({ "change": "blocked" }));
         audit.flush();
-        let page = audit
-            .page(&Query {
-                limit: 2,
-                ..Query::default()
-            })
-            .unwrap();
-        let ids: Vec<i64> = page["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["id"].as_i64().unwrap())
-            .collect();
+        let page = audit.page(&Query { limit: 2, ..Query::default() }).unwrap();
+        let ids: Vec<i64> = page["entries"].as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect();
         assert_eq!(ids.len(), 2);
         assert!(ids[0] > ids[1]);
         assert_eq!(page["next"], json!(ids[1]));
         assert_eq!(page["retentionDays"], 30);
         assert_eq!(page["dropped"], 0);
         let rest = audit
-            .page(&Query {
-                limit: 200,
-                before: Some(ids[1]),
-                ..Query::default()
-            })
+            .page(&Query { limit: 200, before: Some(ids[1]), ..Query::default() })
             .unwrap();
         assert_eq!(rest["entries"].as_array().unwrap().len(), 4);
         assert_eq!(rest["next"], Value::Null);
         // A client's rows include the owner's changes about it.
         let theirs = audit
-            .page(&Query {
-                limit: 200,
-                client: Some("c2".into()),
-                ..Query::default()
-            })
+            .page(&Query { limit: 200, client: Some("c2".into()), ..Query::default() })
             .unwrap();
-        let kinds: Vec<&str> = theirs["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["kind"].as_str().unwrap())
-            .collect();
+        let kinds: Vec<&str> = theirs["entries"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["access", "screenshot", "screenshot"]);
         let access = &theirs["entries"][0];
-        assert_eq!(
-            (access["actor"].as_str(), access["via"].as_str()),
-            (Some("owner"), Some("local"))
-        );
+        assert_eq!((access["actor"].as_str(), access["via"].as_str()), (Some("owner"), Some("local")));
         let by_kind = audit
-            .page(&Query {
-                limit: 200,
-                kind: Some("access".into()),
-                ..Query::default()
-            })
+            .page(&Query { limit: 200, kind: Some("access".into()), ..Query::default() })
             .unwrap();
         assert_eq!(by_kind["entries"].as_array().unwrap().len(), 1);
     }
@@ -1285,16 +1189,14 @@ mod tests {
     #[test]
     fn prunes_by_age_and_by_count() {
         let (_dir, store) = store();
-        let row = |at: i64| {
-            to_row(Entry {
-                at,
-                who: who(),
-                kind: "screenshot",
-                outcome: Outcome::Ok,
-                code: None,
-                detail: json!({}),
-            })
-        };
+        let row = |at: i64| to_row(Entry {
+            at,
+            who: who(),
+            kind: "screenshot",
+            outcome: Outcome::Ok,
+            code: None,
+            detail: json!({}),
+        });
         let now = now_ms();
         let old: Vec<AuditRow> = (0..3).map(|i| row(now - RETENTION_MS - 1000 - i)).collect();
         let fresh: Vec<AuditRow> = (0..10).map(|i| row(now - i)).collect();
@@ -1352,10 +1254,7 @@ mod tests {
         audit.flush_reads(true);
         let entries = all(&audit);
         assert_eq!(entries.len(), 3);
-        let mut counts: Vec<u64> = entries
-            .iter()
-            .map(|e| e["detail"]["count"].as_u64().unwrap())
-            .collect();
+        let mut counts: Vec<u64> = entries.iter().map(|e| e["detail"]["count"].as_u64().unwrap()).collect();
         counts.sort();
         assert_eq!(counts, [1, 1, 4]);
         assert!(entries.iter().all(|e| e["kind"] == "ax-read"));
@@ -1374,25 +1273,14 @@ mod tests {
     #[test]
     fn the_query_is_checked() {
         let params = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
         };
         assert_eq!(Query::parse(&params(&[])).unwrap().limit, 100);
         assert!(Query::parse(&params(&[("limit", "0")])).is_err());
         assert!(Query::parse(&params(&[("limit", "201")])).is_err());
         assert!(Query::parse(&params(&[("kind", "nope")])).is_err());
         assert!(Query::parse(&params(&[("before", "x")])).is_err());
-        let query = Query::parse(&params(&[
-            ("before", "9"),
-            ("client", "c1"),
-            ("kind", "view"),
-        ]))
-        .unwrap();
-        assert_eq!(
-            (query.before, query.client.as_deref(), query.kind.as_deref()),
-            (Some(9), Some("c1"), Some("view"))
-        );
+        let query = Query::parse(&params(&[("before", "9"), ("client", "c1"), ("kind", "view")])).unwrap();
+        assert_eq!((query.before, query.client.as_deref(), query.kind.as_deref()), (Some(9), Some("c1"), Some("view")));
     }
 }

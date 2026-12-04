@@ -291,8 +291,7 @@ type Work = Box<dyn FnOnce() -> Result<()> + Send>;
 fn on_worker(work: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
     use std::sync::mpsc;
     use std::sync::{Mutex, OnceLock};
-    static WORKER: OnceLock<Mutex<mpsc::Sender<(Work, mpsc::SyncSender<Result<()>>)>>> =
-        OnceLock::new();
+    static WORKER: OnceLock<Mutex<mpsc::Sender<(Work, mpsc::SyncSender<Result<()>>)>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         let (send, receive) = mpsc::channel::<(Work, mpsc::SyncSender<Result<()>>)>();
         std::thread::spawn(move || {
@@ -331,9 +330,7 @@ type CaptureWork = Box<dyn FnOnce() + Send>;
 /// request then answers `capture-unavailable` and the helper stays (input still works there).
 /// Only one capture is in flight, so a stuck one leaves no thread per attempt behind, and after
 /// a timeout the next try waits [`CAPTURE_RETRY`].
-pub fn capture_bounded<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
+pub fn capture_bounded<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -354,9 +351,7 @@ pub fn capture_bounded<T: Send + 'static>(
     {
         return Err(unavailable());
     }
-    let busy = BUSY
-        .get_or_init(|| Arc::new(AtomicBool::new(false)))
-        .clone();
+    let busy = BUSY.get_or_init(|| Arc::new(AtomicBool::new(false))).clone();
     if busy.swap(true, Ordering::SeqCst) {
         return Err(unavailable());
     }
@@ -375,12 +370,7 @@ pub fn capture_bounded<T: Send + 'static>(
         let _ = done.send(work());
         finished.store(false, Ordering::SeqCst);
     });
-    if worker
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .send(job)
-        .is_err()
-    {
+    if worker.lock().unwrap_or_else(|p| p.into_inner()).send(job).is_err() {
         busy.store(false, Ordering::SeqCst);
         return Err(unavailable());
     }
@@ -653,11 +643,7 @@ impl Input {
         capture_bounded(move || capture_display_on(display.as_deref(), max_width))
     }
 
-    pub fn frame(
-        &mut self,
-        max_width: u32,
-        display: Option<&str>,
-    ) -> Result<crate::platform::Frame> {
+    pub fn frame(&mut self, max_width: u32, display: Option<&str>) -> Result<crate::platform::Frame> {
         let display = display.map(str::to_string);
         capture_bounded(move || capture_display_frame_on(display.as_deref(), max_width))
     }
@@ -674,19 +660,13 @@ impl Input {
             _ => (MOUSE_MOVED, 0),
         };
         if self.via_job {
-            let kind = if kind == MOUSE_MOVED {
-                MouseKind::Move
-            } else {
-                MouseKind::Drag
-            };
+            let kind = if kind == MOUSE_MOVED { MouseKind::Move } else { MouseKind::Drag };
             return self.job_mouse(kind, button);
         }
         let (source, position, flags) = (self.source as usize, self.position, self.flags());
         on_worker(move || {
             // SAFETY: the source lives as long as this Input; the event is posted and released.
-            let event = unsafe {
-                CGEventCreateMouseEvent(source as CGEventSourceRef, kind, position, button)
-            };
+            let event = unsafe { CGEventCreateMouseEvent(source as CGEventSourceRef, kind, position, button) };
             if !event.is_null() {
                 unsafe { CGEventSetFlags(event, flags) };
             }
@@ -712,30 +692,13 @@ impl Input {
         }
         self.buttons_down[index as usize] = pressed;
         if self.via_job {
-            return self.job_mouse(
-                if pressed {
-                    MouseKind::Down
-                } else {
-                    MouseKind::Up
-                },
-                index,
-            );
+            return self.job_mouse(if pressed { MouseKind::Down } else { MouseKind::Up }, index);
         }
-        let (source, position, flags, clicks) = (
-            self.source as usize,
-            self.position,
-            self.flags(),
-            self.click_state,
-        );
+        let (source, position, flags, clicks) = (self.source as usize, self.position, self.flags(), self.click_state);
         on_worker(move || {
             // SAFETY: as in move_to.
             let event = unsafe {
-                CGEventCreateMouseEvent(
-                    source as CGEventSourceRef,
-                    if pressed { down } else { up },
-                    position,
-                    index,
-                )
+                CGEventCreateMouseEvent(source as CGEventSourceRef, if pressed { down } else { up }, position, index)
             };
             if !event.is_null() {
                 unsafe {
@@ -766,24 +729,14 @@ impl Input {
         if self.via_job {
             let held = self.flags() as u32;
             if key.is_modifier() {
-                return job::send(&[Event::Flags {
-                    code: code.unwrap_or(0),
-                    mask: held,
-                }]);
+                return job::send(&[Event::Flags { code: code.unwrap_or(0), mask: held }]);
             }
-            let code =
-                code.with_context(|| format!("{key:?} can't be typed at the login window"))?;
+            let code = code.with_context(|| format!("{key:?} can't be typed at the login window"))?;
             let character = match key {
                 Key::Char(c) => Some(c),
                 _ => None,
             };
-            return job::send(&job::key_events(
-                code,
-                character,
-                shift && !shortcut,
-                held,
-                pressed,
-            ));
+            return job::send(&job::key_events(code, character, shift && !shortcut, held, pressed));
         }
         let flags = self.flags() | if shift && !shortcut { FLAG_SHIFT } else { 0 };
         if code.is_none() && !matches!(key, Key::Char(_)) {
@@ -792,9 +745,7 @@ impl Input {
         let source = self.source as usize;
         on_worker(move || {
             // SAFETY: as in move_to.
-            let event = unsafe {
-                CGEventCreateKeyboardEvent(source as CGEventSourceRef, code.unwrap_or(0), pressed)
-            };
+            let event = unsafe { CGEventCreateKeyboardEvent(source as CGEventSourceRef, code.unwrap_or(0), pressed) };
             if event.is_null() {
                 bail!("could not create the key event");
             }
@@ -825,10 +776,7 @@ impl Input {
         if self.via_job {
             let mask = self.flags() as u32;
             if key.modifier.is_some() {
-                return job::send(&[Event::Flags {
-                    code: key.mac,
-                    mask,
-                }]);
+                return job::send(&[Event::Flags { code: key.mac, mask }]);
             }
             let char_code = job::special_char_code(key.mac);
             return job::send(&[Event::Key {
@@ -842,8 +790,7 @@ impl Input {
         let (source, code, flags) = (self.source as usize, key.mac, self.flags());
         on_worker(move || {
             // SAFETY: as in move_to.
-            let event =
-                unsafe { CGEventCreateKeyboardEvent(source as CGEventSourceRef, code, pressed) };
+            let event = unsafe { CGEventCreateKeyboardEvent(source as CGEventSourceRef, code, pressed) };
             if event.is_null() {
                 bail!("could not create the key event");
             }
@@ -861,23 +808,13 @@ impl Input {
         // Positive requests scroll down/right; macOS wheel deltas point the other way.
         if self.via_job {
             let clamp = |delta: i32| (-delta).clamp(-100, 100) as i16;
-            return job::send(&[Event::Scroll {
-                dy: clamp(dy),
-                dx: clamp(dx),
-            }]);
+            return job::send(&[Event::Scroll { dy: clamp(dy), dx: clamp(dx) }]);
         }
         let source = self.source as usize;
         on_worker(move || {
             // SAFETY: as in move_to.
             let event = unsafe {
-                CGEventCreateScrollWheelEvent2(
-                    source as CGEventSourceRef,
-                    SCROLL_UNITS_LINE,
-                    2,
-                    -dy,
-                    -dx,
-                    0,
-                )
+                CGEventCreateScrollWheelEvent2(source as CGEventSourceRef, SCROLL_UNITS_LINE, 2, -dy, -dx, 0)
             };
             post(event)
         })
@@ -965,16 +902,11 @@ impl Input {
             (KEYCODE_V, false),
             (KEYCODE_COMMAND, false),
         ] {
-            let event_flags = if code == KEYCODE_COMMAND && !down {
-                self.flags()
-            } else {
-                flags
-            };
+            let event_flags = if code == KEYCODE_COMMAND && !down { self.flags() } else { flags };
             let source = self.source as usize;
             on_worker(move || {
                 // SAFETY: as in move_to.
-                let event =
-                    unsafe { CGEventCreateKeyboardEvent(source as CGEventSourceRef, code, down) };
+                let event = unsafe { CGEventCreateKeyboardEvent(source as CGEventSourceRef, code, down) };
                 if !event.is_null() {
                     unsafe { CGEventSetFlags(event, event_flags) };
                 }

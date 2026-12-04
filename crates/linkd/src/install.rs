@@ -342,9 +342,7 @@ fn running(path: &Path) -> bool {
 /// SIGTERM: the daemon stops as it does on any SIGTERM, the window exits.
 #[cfg(unix)]
 fn signal(path: &Path) {
-    let _ = crate::util::command("pkill")
-        .args(["-f", &pattern(path)])
-        .status();
+    let _ = crate::util::command("pkill").args(["-f", &pattern(path)]).status();
 }
 
 #[cfg(windows)]
@@ -622,10 +620,7 @@ mod tests {
             plist_version("<key>CFBundleShortVersionString</key><true/><string>1.0</string>"),
             None
         );
-        assert_eq!(
-            plist_version("<key>CFBundleName</key><string>x</string>"),
-            None
-        );
+        assert_eq!(plist_version("<key>CFBundleName</key><string>x</string>"), None);
     }
 
     #[cfg(not(target_os = "macos"))]

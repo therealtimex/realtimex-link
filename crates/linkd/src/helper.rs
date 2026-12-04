@@ -179,8 +179,7 @@ mod session {
             let raw = self.handle.0 as usize;
             tokio::task::spawn_blocking(move || {
                 let handle = raw as HANDLE;
-                if unsafe { win::WaitForSingleObject(handle, win::INFINITE) } != win::WAIT_OBJECT_0
-                {
+                if unsafe { win::WaitForSingleObject(handle, win::INFINITE) } != win::WAIT_OBJECT_0 {
                     return None;
                 }
                 let mut code = 0u32;
@@ -216,10 +215,7 @@ mod session {
     /// SYSTEM's own token, moved to the console session.
     fn console_token(session: u32) -> std::io::Result<Handle> {
         let mut own: HANDLE = std::ptr::null_mut();
-        if unsafe {
-            win::OpenProcessToken(win::GetCurrentProcess(), win::TOKEN_ALL_ACCESS, &mut own)
-        } == 0
-        {
+        if unsafe { win::OpenProcessToken(win::GetCurrentProcess(), win::TOKEN_ALL_ACCESS, &mut own) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
         let own = Handle(own);
@@ -274,9 +270,7 @@ mod session {
                 0,
                 win::CREATE_NO_WINDOW | win::CREATE_UNICODE_ENVIRONMENT,
                 std::ptr::null(),
-                directory
-                    .as_ref()
-                    .map_or(std::ptr::null(), |dir| dir.as_ptr()),
+                directory.as_ref().map_or(std::ptr::null(), |dir| dir.as_ptr()),
                 &startup,
                 &mut information,
             )

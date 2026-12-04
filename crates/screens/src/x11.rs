@@ -537,11 +537,7 @@ fn monitors(x: &X) -> Result<Vec<Monitor>> {
     }
     if list.is_empty() {
         let root = x.conn.get_geometry(x.root)?.reply()?;
-        list.push((
-            WHOLE_SCREEN.to_string(),
-            (0, 0, root.width, root.height),
-            true,
-        ));
+        list.push((WHOLE_SCREEN.to_string(), (0, 0, root.width, root.height), true));
     }
     Ok(list)
 }

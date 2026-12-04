@@ -23,8 +23,8 @@ use windows::Win32::Security::{
     TokenIntegrityLevel, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
-    WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    ProcessIdToSessionId, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
@@ -101,12 +101,7 @@ fn app_names(exe: &str) -> (String, String) {
 fn hosted_app(frame: HWND) -> Option<(u32, String)> {
     // SAFETY: plain Win32 queries on a window handle; a closed one fails harmlessly.
     let core = unsafe {
-        FindWindowExW(
-            Some(frame),
-            None,
-            w!("Windows.UI.Core.CoreWindow"),
-            PCWSTR::null(),
-        )
+        FindWindowExW(Some(frame), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null())
     }
     .ok()
     .filter(|core| !core.is_invalid())?;
@@ -417,14 +412,10 @@ mod tests {
     #[test]
     fn a_uwp_frame_is_named_by_the_app_it_hosts() {
         assert!(is_frame_host("applicationframehost.exe"));
-        assert!(is_frame_host(
-            r"C:\Windows\System32\ApplicationFrameHost.exe"
-        ));
+        assert!(is_frame_host(r"C:\Windows\System32\ApplicationFrameHost.exe"));
         assert!(!is_frame_host("notepad.exe"));
         assert_eq!(
-            app_names(
-                r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe\CalculatorApp.exe"
-            ),
+            app_names(r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe\CalculatorApp.exe"),
             ("calculatorapp.exe".to_string(), "CalculatorApp".to_string())
         );
     }

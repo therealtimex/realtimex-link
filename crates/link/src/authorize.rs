@@ -69,10 +69,7 @@ struct Refusal {
 }
 
 fn refused(code: &'static str, message: impl Into<String>) -> Refusal {
-    Refusal {
-        code,
-        message: message.into(),
-    }
+    Refusal { code, message: message.into() }
 }
 
 /// `--authorize-unattended …`: the prompt, the root step, and its answer on stdout.
@@ -89,9 +86,7 @@ pub fn run(args: &[String]) -> ! {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("rtx-linkd")));
     let answer = match tool {
-        None => {
-            json!({ "error": "no rtx-linkd next to RealTimeX Link", "code": ADMIN_PROMPT_UNAVAILABLE })
-        }
+        None => json!({ "error": "no rtx-linkd next to RealTimeX Link", "code": ADMIN_PROMPT_UNAVAILABLE }),
         Some(tool) => {
             let apply = vec![
                 "unattended-apply".to_string(),
@@ -100,22 +95,14 @@ pub fn run(args: &[String]) -> ! {
                 "--data-dir".to_string(),
                 value("--data-dir"),
             ];
-            match run_as_admin(
-                &tool,
-                &apply,
-                &crate::i18n::t("settings.startWithComputerPrompt"),
-            ) {
+            match run_as_admin(&tool, &apply, &crate::i18n::t("settings.startWithComputerPrompt")) {
                 Ok(answer) => answer,
                 Err(refusal) => json!({ "error": refusal.message, "code": refusal.code }),
             }
         }
     };
     println!("{answer}");
-    std::process::exit(if answer.get("ok") == Some(&Value::Bool(true)) {
-        0
-    } else {
-        1
-    });
+    std::process::exit(if answer.get("ok") == Some(&Value::Bool(true)) { 0 } else { 1 });
 }
 
 /// Ask for an administrator, then run `tool args…` as root; its output (one JSON line).
@@ -125,15 +112,11 @@ fn run_as_admin(tool: &Path, args: &[String], prompt: &str) -> Result<serde_json
         let name = c"AuthorizationExecuteWithPrivileges";
         let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
         if symbol.is_null() {
-            return Err(refused(
-                ADMIN_PROMPT_UNAVAILABLE,
-                "This Mac can't show the administrator prompt",
-            ));
+            return Err(refused(ADMIN_PROMPT_UNAVAILABLE, "This Mac can't show the administrator prompt"));
         }
         std::mem::transmute::<*mut c_void, ExecuteWithPrivileges>(symbol)
     };
-    let to_c =
-        |text: &str| CString::new(text).map_err(|_| refused("bad-request", "a NUL in an argument"));
+    let to_c = |text: &str| CString::new(text).map_err(|_| refused("bad-request", "a NUL in an argument"));
     let tool = to_c(&tool.to_string_lossy())?;
     let args: Vec<CString> = args.iter().map(|arg| to_c(arg)).collect::<Result<_, _>>()?;
     let prompt = to_c(prompt)?;
@@ -144,31 +127,17 @@ fn run_as_admin(tool: &Path, args: &[String], prompt: &str) -> Result<serde_json
     unsafe {
         let mut authorization: *mut c_void = std::ptr::null_mut();
         if AuthorizationCreate(std::ptr::null(), std::ptr::null(), 0, &mut authorization) != 0 {
-            return Err(refused(
-                ADMIN_PROMPT_UNAVAILABLE,
-                "Authorization Services didn't start",
-            ));
+            return Err(refused(ADMIN_PROMPT_UNAVAILABLE, "Authorization Services didn't start"));
         }
-        let mut item = AuthorizationItem {
-            name: right.as_ptr(),
-            value_length: 0,
-            value: std::ptr::null_mut(),
-            flags: 0,
-        };
-        let rights = AuthorizationItemSet {
-            count: 1,
-            items: &mut item,
-        };
+        let mut item = AuthorizationItem { name: right.as_ptr(), value_length: 0, value: std::ptr::null_mut(), flags: 0 };
+        let rights = AuthorizationItemSet { count: 1, items: &mut item };
         let mut prompt_item = AuthorizationItem {
             name: prompt_key.as_ptr(),
             value_length: prompt.as_bytes().len(),
             value: prompt.as_ptr() as *mut c_void,
             flags: 0,
         };
-        let environment = AuthorizationItemSet {
-            count: 1,
-            items: &mut prompt_item,
-        };
+        let environment = AuthorizationItemSet { count: 1, items: &mut prompt_item };
         let status = AuthorizationCopyRights(
             authorization,
             &rights,
@@ -181,10 +150,7 @@ fn run_as_admin(tool: &Path, args: &[String], prompt: &str) -> Result<serde_json
             return Err(if status == CANCELED {
                 refused(ADMIN_CANCELLED, "The administrator prompt was cancelled")
             } else {
-                refused(
-                    ADMIN_PROMPT_UNAVAILABLE,
-                    format!("The administrator prompt failed ({status})"),
-                )
+                refused(ADMIN_PROMPT_UNAVAILABLE, format!("The administrator prompt failed ({status})"))
             });
         }
         let mut argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
@@ -193,10 +159,7 @@ fn run_as_admin(tool: &Path, args: &[String], prompt: &str) -> Result<serde_json
         let status = execute(authorization, tool.as_ptr(), 0, argv.as_ptr(), &mut pipe);
         AuthorizationFree(authorization, 0);
         if status != 0 {
-            return Err(refused(
-                ADMIN_PROMPT_UNAVAILABLE,
-                format!("The root step didn't start ({status})"),
-            ));
+            return Err(refused(ADMIN_PROMPT_UNAVAILABLE, format!("The root step didn't start ({status})")));
         }
         let mut output = Vec::new();
         if !pipe.is_null() {
@@ -210,10 +173,7 @@ fn run_as_admin(tool: &Path, args: &[String], prompt: &str) -> Result<serde_json
             }
             libc::fclose(pipe);
         }
-        let line = output
-            .split(|&b| b == b'\n')
-            .find(|line| !line.is_empty())
-            .unwrap_or_default();
+        let line = output.split(|&b| b == b'\n').find(|line| !line.is_empty()).unwrap_or_default();
         Ok(serde_json::from_slice(line).unwrap_or_default())
     }
 }

@@ -85,11 +85,7 @@ pub fn remember(dir: &Path) {
 pub fn is_standard() -> bool {
     let standard = PathBuf::from(default_data_dir_for(
         std::env::consts::OS,
-        &|name| {
-            (name != "RTX_LINK_DATA_DIR")
-                .then(|| user_env(name))
-                .flatten()
-        },
+        &|name| (name != "RTX_LINK_DATA_DIR").then(|| user_env(name)).flatten(),
         &home_dir(),
     ));
     DATA_DIR
@@ -196,10 +192,7 @@ mod tests {
         assert_eq!(
             install_dirs_for(
                 "windows",
-                &env_of(&[
-                    ("ProgramW6432", "D:\\Programs"),
-                    ("ProgramFiles", "C:\\x86")
-                ]),
+                &env_of(&[("ProgramW6432", "D:\\Programs"), ("ProgramFiles", "C:\\x86")]),
                 "C:\\Users\\me"
             ),
             ["D:\\Programs\\RealTimeX Link"]
@@ -210,10 +203,7 @@ mod tests {
         );
         assert_eq!(
             install_dirs_for("linux", &env_of(&[]), "/home/me"),
-            [
-                "/opt/RealTimeX Link",
-                "/home/me/.local/share/realtimex-link"
-            ]
+            ["/opt/RealTimeX Link", "/home/me/.local/share/realtimex-link"]
         );
     }
 

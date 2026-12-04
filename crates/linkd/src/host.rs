@@ -895,9 +895,7 @@ impl Host {
     /// the settings, taken by the next remote session (realtimex-link#12).
     pub fn set_virtual_displays(&self, count: u64) -> Result<(), ApiError> {
         if !crate::backend::VIRTUAL_DISPLAYS.contains(&count) {
-            return Err(ApiError::bad_request(
-                "count must be an integer from 1 to 4",
-            ));
+            return Err(ApiError::bad_request("count must be an integer from 1 to 4"));
         }
         self.state().virtual_displays = count as u32;
         self.save_settings()?;
@@ -1543,9 +1541,9 @@ fn request_who(request: &crate::requests::Request) -> AuditWho {
 /// The subject of the owner's answer to a request: the client it admitted, else the request's
 /// own names.
 fn request_subject(request: &crate::requests::Request, admitted: Option<&Value>) -> Value {
-    admitted.cloned().unwrap_or_else(
-        || json!({ "id": null, "name": request.client_name, "machine": request.machine }),
-    )
+    admitted.cloned().unwrap_or_else(|| {
+        json!({ "id": null, "name": request.client_name, "machine": request.machine })
+    })
 }
 
 struct Who {
@@ -1673,11 +1671,7 @@ mod tests {
         assert_eq!(store.get(keys::SETTINGS), Some(json!({})));
         host.reconcile().await;
         tokio::task::yield_now().await;
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
         assert_eq!(tailscale::DETECTS.with(|count| count.get()), before);
         // Before the watcher's first answer, Tailscale is unknown, not missing.
         assert!(!host.state().tailscale_checked);

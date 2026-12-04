@@ -583,9 +583,7 @@ mod tests {
             on_display(name, params, Some("2"));
         }
         assert_eq!(ops[0].1["display"], "2");
-        assert!(ops[1..]
-            .iter()
-            .all(|(_, params)| params.get("display").is_none()));
+        assert!(ops[1..].iter().all(|(_, params)| params.get("display").is_none()));
     }
 
     #[test]
@@ -602,22 +600,13 @@ mod tests {
     fn a_batch_that_failed_after_input_went_out_is_never_repeated_by_itself() {
         // Nothing ran yet: the code's own rule (input-blocked: delivery none).
         let first = delivered(ApiError::coded(409, "input-blocked", "x"), 0).body();
-        assert_eq!(
-            (first["retry"].as_str(), first["delivery"].as_str()),
-            (Some("no"), Some("none"))
-        );
+        assert_eq!((first["retry"].as_str(), first["delivery"].as_str()), (Some("no"), Some("none")));
         let first = delivered(ApiError::new(502, "exited"), 0).body();
         assert_eq!(first["retry"], "after");
         // An op of it already ran, or the helper never answered: it may have landed.
         let later = delivered(ApiError::new(502, "exited"), 2).body();
-        assert_eq!(
-            (later["retry"].as_str(), later["delivery"].as_str()),
-            (Some("no"), Some("unknown"))
-        );
+        assert_eq!((later["retry"].as_str(), later["delivery"].as_str()), (Some("no"), Some("unknown")));
         let timeout = delivered(ApiError::new(504, "timed out"), 0).body();
-        assert_eq!(
-            (timeout["retry"].as_str(), timeout["delivery"].as_str()),
-            (Some("no"), Some("unknown"))
-        );
+        assert_eq!((timeout["retry"].as_str(), timeout["delivery"].as_str()), (Some("no"), Some("unknown")));
     }
 }

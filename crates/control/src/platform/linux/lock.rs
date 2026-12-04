@@ -35,9 +35,7 @@ static SYSTEM_BUS: Mutex<Option<Connection>> = Mutex::new(None);
 pub fn lock_state() -> Option<bool> {
     let gnome = ask(&SESSION_BUS, true, gnome_active);
     let logind = ask(&SYSTEM_BUS, false, logind_locked);
-    combine(gnome, logind, || {
-        ask(&SESSION_BUS, true, freedesktop_active)
-    })
+    combine(gnome, logind, || ask(&SESSION_BUS, true, freedesktop_active))
 }
 
 /// Known to be locked (the screenshot's `locked`, which only says what the picture shows).
@@ -47,11 +45,7 @@ pub fn screen_locked() -> bool {
 
 /// Locked if any says so; else not locked if any answered; else unknown. The freedesktop
 /// screensaver is asked only when GNOME's didn't answer.
-fn combine(
-    gnome: Option<bool>,
-    logind: Option<bool>,
-    freedesktop: impl FnOnce() -> Option<bool>,
-) -> Option<bool> {
+fn combine(gnome: Option<bool>, logind: Option<bool>, freedesktop: impl FnOnce() -> Option<bool>) -> Option<bool> {
     let other = if gnome.is_none() { freedesktop() } else { None };
     let answers = [gnome, logind, other];
     if answers.contains(&Some(true)) {
@@ -61,27 +55,16 @@ fn combine(
 }
 
 /// One question on a kept connection; the connection is dropped and made again after a failure.
-fn ask(
-    bus: &Mutex<Option<Connection>>,
-    session: bool,
-    question: fn(&Connection) -> zbus::Result<bool>,
-) -> Option<bool> {
+fn ask(bus: &Mutex<Option<Connection>>, session: bool, question: fn(&Connection) -> zbus::Result<bool>) -> Option<bool> {
     let mut slot = bus.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if slot.is_none() {
-        let builder = if session {
-            connection::Builder::session()
-        } else {
-            connection::Builder::system()
-        };
+        let builder = if session { connection::Builder::session() } else { connection::Builder::system() };
         *slot = builder.ok()?.method_timeout(ASK_TIMEOUT).build().ok();
     }
     let answer = question(slot.as_ref()?);
     if answer.is_err() {
         // A missing service is an answer to keep the connection for; anything else, start over.
-        if !matches!(
-            answer,
-            Err(zbus::Error::MethodError(..)) | Err(zbus::Error::FDO(..))
-        ) {
+        if !matches!(answer, Err(zbus::Error::MethodError(..)) | Err(zbus::Error::FDO(..))) {
             *slot = None;
         }
     }
@@ -114,24 +97,12 @@ fn freedesktop_active(bus: &Connection) -> zbus::Result<bool> {
 fn logind_locked(bus: &Connection) -> zbus::Result<bool> {
     let uid = unsafe { libc::getuid() };
     let user = bus
-        .call_method(
-            Some(LOGIND),
-            "/org/freedesktop/login1",
-            Some("org.freedesktop.login1.Manager"),
-            "GetUser",
-            &(uid,),
-        )?
+        .call_method(Some(LOGIND), "/org/freedesktop/login1", Some("org.freedesktop.login1.Manager"), "GetUser", &(uid,))?
         .body()
         .deserialize::<OwnedObjectPath>()?;
     let display = property(bus, user.as_str(), "org.freedesktop.login1.User", "Display")?;
-    let session = graphical_session(&display)
-        .unwrap_or_else(|| "/org/freedesktop/login1/session/auto".to_string());
-    let hint = property(
-        bus,
-        &session,
-        "org.freedesktop.login1.Session",
-        "LockedHint",
-    )?;
+    let session = graphical_session(&display).unwrap_or_else(|| "/org/freedesktop/login1/session/auto".to_string());
+    let hint = property(bus, &session, "org.freedesktop.login1.Session", "LockedHint")?;
     match &*hint {
         Value::Bool(locked) => Ok(*locked),
         _ => Err(zbus::Error::Failure("LockedHint is not a boolean".into())),
@@ -150,15 +121,9 @@ fn graphical_session(display: &Value<'_>) -> Option<String> {
 }
 
 fn property(bus: &Connection, path: &str, interface: &str, name: &str) -> zbus::Result<OwnedValue> {
-    bus.call_method(
-        Some(LOGIND),
-        path,
-        Some(PROPERTIES),
-        "Get",
-        &(interface, name),
-    )?
-    .body()
-    .deserialize::<OwnedValue>()
+    bus.call_method(Some(LOGIND), path, Some(PROPERTIES), "Get", &(interface, name))?
+        .body()
+        .deserialize::<OwnedValue>()
 }
 
 #[cfg(test)]

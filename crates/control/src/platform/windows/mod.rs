@@ -135,20 +135,11 @@ impl Input {
     }
 
     /// Screenshots don't go through input on Windows (see `screenshot_needs_input`).
-    pub fn screenshot(
-        &mut self,
-        max_width: u32,
-        _live: bool,
-        display: Option<&str>,
-    ) -> Result<Shot> {
+    pub fn screenshot(&mut self, max_width: u32, _live: bool, display: Option<&str>) -> Result<Shot> {
         screens::capture_display_on(display, max_width)
     }
 
-    pub fn frame(
-        &mut self,
-        max_width: u32,
-        display: Option<&str>,
-    ) -> Result<crate::platform::Frame> {
+    pub fn frame(&mut self, max_width: u32, display: Option<&str>) -> Result<crate::platform::Frame> {
         screens::capture_display_frame_on(display, max_width)
     }
 

@@ -42,9 +42,7 @@ pub fn path_for(data_dir: &Path, standard: bool) -> PathBuf {
     if standard {
         let home = crate::paths::home_dir();
         if !home.is_empty() {
-            return PathBuf::from(home)
-                .join("Library/Logs/RealTimeX Link")
-                .join(FILE_NAME);
+            return PathBuf::from(home).join("Library/Logs/RealTimeX Link").join(FILE_NAME);
         }
     }
     let _ = standard;
@@ -178,8 +176,9 @@ pub fn process_name(pid: u32) -> String {
     {
         let mut buffer = [0u8; 256];
         // SAFETY: proc_name writes at most `buffer.len()` bytes into the buffer.
-        let length =
-            unsafe { libc::proc_name(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        let length = unsafe {
+            libc::proc_name(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32)
+        };
         if length > 0 {
             return String::from_utf8_lossy(&buffer[..length as usize]).into_owned();
         }
@@ -215,10 +214,7 @@ mod tests {
         // Other tests may log meanwhile: look for these lines, not at the whole file.
         let text = std::fs::read_to_string(&path).unwrap();
         let first = text.lines().find(|l| l.ends_with(" first")).expect(&text);
-        assert!(
-            first.starts_with("20") && first.ends_with("Z first"),
-            "{text}"
-        );
+        assert!(first.starts_with("20") && first.ends_with("Z first"), "{text}");
         assert!(text.lines().any(|l| l.ends_with("Z second")), "{text}");
         for n in 0..40 {
             line(&format!("entry {n:02} {}", "x".repeat(40)));
@@ -229,11 +225,7 @@ mod tests {
         assert!(numbered(3).is_file());
         assert!(!numbered(4).exists());
         for file in [path.clone(), numbered(1), numbered(2), numbered(3)] {
-            assert!(
-                std::fs::metadata(&file).unwrap().len() <= 200,
-                "{}",
-                file.display()
-            );
+            assert!(std::fs::metadata(&file).unwrap().len() <= 200, "{}", file.display());
         }
         assert!(std::fs::read_to_string(&path).unwrap().contains("entry 39"));
         #[cfg(unix)]

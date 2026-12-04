@@ -200,16 +200,10 @@ mod tests {
         assert_eq!(shown(None, &list).as_deref(), Some("1"));
         assert_eq!(
             check(Some("1"), true, Some("1"), &list, &list),
-            Checked {
-                switch_to: None,
-                push: None
-            }
+            Checked { switch_to: None, push: None }
         );
         // A view that never had a list (enumeration failed at its start) is given the primary.
-        assert_eq!(
-            check(None, true, None, &[], &list).switch_to.as_deref(),
-            Some("1")
-        );
+        assert_eq!(check(None, true, None, &[], &list).switch_to.as_deref(), Some("1"));
     }
 
     #[test]
@@ -222,20 +216,13 @@ mod tests {
         assert_eq!(push["type"], "displays");
         assert_eq!(push["display"], "1");
         assert_eq!(push["displays"], json!(after));
-        assert_eq!(
-            push["fallback"],
-            json!({ "from": "2", "reason": "display_removed" })
-        );
+        assert_eq!(push["fallback"], json!({ "from": "2", "reason": "display_removed" }));
     }
 
     #[test]
     fn a_list_that_changed_around_the_view_is_pushed_without_a_fallback() {
         let before = two();
-        let after = vec![
-            display("1", true, 0),
-            display("2", false, 1920),
-            display("3", false, 3840),
-        ];
+        let after = vec![display("1", true, 0), display("2", false, 1920), display("3", false, 3840)];
         let checked = check(Some("2"), false, Some("2"), &before, &after);
         assert_eq!(checked.switch_to, None);
         let push = checked.push.unwrap();
@@ -254,20 +241,14 @@ mod tests {
         assert_eq!(checked.switch_to.as_deref(), Some("2"));
         let push = checked.push.unwrap();
         assert_eq!(push["display"], "2");
-        assert_eq!(
-            push["fallback"],
-            json!({ "from": "1", "reason": "display_removed" })
-        );
+        assert_eq!(push["fallback"], json!({ "from": "1", "reason": "display_removed" }));
         // The primary moved with both attached: a handover without a fallback.
         let swapped = vec![display("1", false, 0), display("2", true, 1920)];
         let checked = check(Some("1"), true, Some("1"), &before, &swapped);
         assert_eq!(checked.switch_to.as_deref(), Some("2"));
         assert!(checked.push.unwrap().get("fallback").is_none());
         // A view that chose display 1 stays on it.
-        assert_eq!(
-            check(Some("1"), false, Some("1"), &before, &swapped).switch_to,
-            None
-        );
+        assert_eq!(check(Some("1"), false, Some("1"), &before, &swapped).switch_to, None);
     }
 
     #[test]
@@ -280,28 +261,16 @@ mod tests {
         let push = checked.push.unwrap();
         assert_eq!(push["display"], "1");
         assert_eq!(push["displays"], json!([display("1", true, 0)]));
-        assert_eq!(
-            push["fallback"],
-            json!({ "from": "2", "reason": "display_unavailable" })
-        );
+        assert_eq!(push["fallback"], json!({ "from": "2", "reason": "display_unavailable" }));
         // Gone.
         let push = lost(Some("3"), DISPLAY_REMOVED, &list).push.unwrap();
         assert_eq!(push["fallback"]["reason"], "display_removed");
         // The primary itself, with nothing else: nowhere to go.
         assert_eq!(
             lost(Some("1"), DISPLAY_UNAVAILABLE, &[display("1", true, 0)]),
-            Checked {
-                switch_to: None,
-                push: None
-            }
+            Checked { switch_to: None, push: None }
         );
-        assert_eq!(
-            lost(None, DISPLAY_REMOVED, &list),
-            Checked {
-                switch_to: None,
-                push: None
-            }
-        );
+        assert_eq!(lost(None, DISPLAY_REMOVED, &list), Checked { switch_to: None, push: None });
         // An MJPEG stream moves on for either code, and only those.
         assert!(stream_falls_back(Some("display-not-found")));
         assert!(stream_falls_back(Some("display-unavailable")));
@@ -322,10 +291,7 @@ mod tests {
 
     #[test]
     fn primary_and_names() {
-        assert_eq!(
-            primary(&[display("a", false, 0), display("b", false, 5)]).as_deref(),
-            Some("a")
-        );
+        assert_eq!(primary(&[display("a", false, 0), display("b", false, 5)]).as_deref(), Some("a"));
         assert_eq!(primary(&[]), None);
         assert_eq!(named(Some(&json!("2"))).as_deref(), Some("2"));
         assert_eq!(named(Some(&json!(""))), None);

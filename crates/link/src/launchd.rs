@@ -24,11 +24,7 @@ extern "C" fn pass_on(signal: libc::c_int) {
 }
 
 extern "C" {
-    fn launch_activate_socket(
-        name: *const libc::c_char,
-        fds: *mut *mut libc::c_int,
-        count: *mut libc::size_t,
-    ) -> libc::c_int;
+    fn launch_activate_socket(name: *const libc::c_char, fds: *mut *mut libc::c_int, count: *mut libc::size_t) -> libc::c_int;
 }
 
 /// The supervisor's listening socket, from launchd (`Sockets` → `Listeners` in its plist).
@@ -37,8 +33,7 @@ fn checked_in_socket() -> Option<RawFd> {
     let mut count: libc::size_t = 0;
     // SAFETY: launchd fills a malloc'd array of `count` fds, freed here; extra fds are closed.
     unsafe {
-        if launch_activate_socket(c"Listeners".as_ptr(), &mut fds, &mut count) != 0 || fds.is_null()
-        {
+        if launch_activate_socket(c"Listeners".as_ptr(), &mut fds, &mut count) != 0 || fds.is_null() {
             return None;
         }
         let list = std::slice::from_raw_parts(fds, count).to_vec();

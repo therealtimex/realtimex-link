@@ -28,11 +28,7 @@ extern "C" {
     fn CFDataGetLength(data: *const c_void) -> isize;
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
     fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
-    fn CFStringCreateWithCString(
-        allocator: *const c_void,
-        text: *const i8,
-        encoding: u32,
-    ) -> *const c_void;
+    fn CFStringCreateWithCString(allocator: *const c_void, text: *const i8, encoding: u32) -> *const c_void;
     fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> bool;
 }
 
@@ -44,11 +40,7 @@ pub fn screen_locked() -> bool {
         if dictionary.is_null() {
             return false;
         }
-        let key = CFStringCreateWithCString(
-            std::ptr::null(),
-            c"CGSSessionScreenIsLocked".as_ptr(),
-            0x0800_0100,
-        );
+        let key = CFStringCreateWithCString(std::ptr::null(), c"CGSSessionScreenIsLocked".as_ptr(), 0x0800_0100);
         let value = CFDictionaryGetValue(dictionary, key);
         let mut locked: i32 = 0;
         // kCFNumberSInt32Type; a CFBoolean reads the same way.
@@ -70,8 +62,7 @@ fn display_id(display: Option<&str>) -> Result<u32> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
     // SAFETY: the buffer holds `ids.len()` ids and CoreGraphics writes at most that many.
-    let listed =
-        unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0;
+    let listed = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0;
     let attached = &ids[..count.min(ids.len() as u32) as usize];
     match id.parse::<u32>() {
         Ok(number) if listed && attached.contains(&number) => Ok(number),
@@ -94,11 +85,7 @@ fn display_bgra<T>(display: Option<&str>, with: impl FnOnce(&Bgra) -> Result<T>)
             }
             bail!("the display can't be captured");
         }
-        let (width, height, stride) = (
-            CGImageGetWidth(image),
-            CGImageGetHeight(image),
-            CGImageGetBytesPerRow(image),
-        );
+        let (width, height, stride) = (CGImageGetWidth(image), CGImageGetHeight(image), CGImageGetBytesPerRow(image));
         if CGImageGetBitsPerPixel(image) != 32 {
             CFRelease(image);
             bail!("the display's picture isn't 32-bit");
@@ -108,17 +95,11 @@ fn display_bgra<T>(display: Option<&str>, with: impl FnOnce(&Bgra) -> Result<T>)
             CFRelease(image);
             bail!("the display's picture has no data");
         }
-        let bytes =
-            std::slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
+        let bytes = std::slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
         let result = if bytes.len() < stride * height {
             Err(anyhow::anyhow!("the display's picture is short"))
         } else {
-            with(&Bgra {
-                width,
-                height,
-                stride,
-                data: bytes,
-            })
+            with(&Bgra { width, height, stride, data: bytes })
         };
         CFRelease(data);
         CFRelease(image);
@@ -146,11 +127,6 @@ pub fn frame(display: Option<&str>, max_width: u32) -> Result<super::super::Fram
     display_bgra(display, |image| {
         let (width, height) = fit_width(image.width, image.height, max_width as usize);
         let data: Arc<[u8]> = scale_bgra(image, width, height).into();
-        Ok(super::super::Frame {
-            data,
-            width: width as u32,
-            height: height as u32,
-            seq: 0,
-        })
+        Ok(super::super::Frame { data, width: width as u32, height: height as u32, seq: 0 })
     })
 }

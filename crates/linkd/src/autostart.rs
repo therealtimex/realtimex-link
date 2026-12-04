@@ -78,8 +78,7 @@ pub fn set(on: bool) -> Result<()> {
 /// remember that it was retired. True when it cleared one now (the caller logs it), false when
 /// there was none or it was cleared before.
 pub fn retire_opt_out(store: &Store) -> Result<bool> {
-    if store.get(OPT_OUT_RETIRED_KEY) == Some(Value::Bool(true)) && store.get(OPT_OUT_KEY).is_none()
-    {
+    if store.get(OPT_OUT_RETIRED_KEY) == Some(Value::Bool(true)) && store.get(OPT_OUT_KEY).is_none() {
         return Ok(false);
     }
     let had = store.get(OPT_OUT_KEY).is_some();
@@ -231,12 +230,11 @@ fn in_current_form(text: &str) -> bool {
 /// Whether a LaunchAgent names RealTimeX.AI as its app.
 #[cfg(any(target_os = "macos", test))]
 fn names_realtimex(text: &str) -> bool {
-    text.find("<key>AssociatedBundleIdentifiers</key>")
-        .is_some_and(|at| {
-            text[at..]
-                .split_once("<string>")
-                .is_some_and(|(_, rest)| rest.starts_with(&format!("{ASSOCIATED_APP}</string>")))
-        })
+    text.find("<key>AssociatedBundleIdentifiers</key>").is_some_and(|at| {
+        text[at..]
+            .split_once("<string>")
+            .is_some_and(|(_, rest)| rest.starts_with(&format!("{ASSOCIATED_APP}</string>")))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -277,8 +275,7 @@ mod platform {
         let path = plist();
         std::fs::create_dir_all(path.parent().unwrap())?;
         let text = super::launch_agent_text(LABEL, &escape(program));
-        std::fs::write(&path, text)
-            .with_context(|| format!("could not write {}", path.display()))?;
+        std::fs::write(&path, text).with_context(|| format!("could not write {}", path.display()))?;
         // The tray this session started keeps running; the next login starts it from the new item
         // (or rtx-link's launchd hand-off bootstraps it, link/src/main.rs).
         super::remove_file(&plist_named(OLD_LABEL))
@@ -469,10 +466,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         // An install the 2026-10-23 app builds turned off.
         store.set(OPT_OUT_KEY, &json!(true)).unwrap();
-        assert!(
-            retire_opt_out(&store).unwrap(),
-            "cleared now: the caller logs it"
-        );
+        assert!(retire_opt_out(&store).unwrap(), "cleared now: the caller logs it");
         assert_eq!(store.get(OPT_OUT_KEY), None);
         assert_eq!(store.get(OPT_OUT_RETIRED_KEY), Some(json!(true)));
         // Kept across restarts, and never logged again.
@@ -543,15 +537,10 @@ mod tests {
         );
         assert!(names_realtimex(today));
         // An item from before #11: not in today's form, so follow() rewrites it once.
-        let older = today.replace(
-            "<key>AssociatedBundleIdentifiers</key>\n  <string>co.realtimex.ai</string>\n",
-            "",
-        );
+        let older = today.replace("<key>AssociatedBundleIdentifiers</key>\n  <string>co.realtimex.ai</string>\n", "");
         assert!(!names_realtimex(&older));
         assert_eq!(launch_agent_program(&older), launch_agent_program(today));
-        assert!(!names_realtimex(
-            &today.replace("co.realtimex.ai", "com.example.other")
-        ));
+        assert!(!names_realtimex(&today.replace("co.realtimex.ai", "com.example.other")));
         // The present-but-not-ours case: rewritten (Change::Add), never removed.
         assert_eq!(change(true, true, true, false), Change::Add);
     }

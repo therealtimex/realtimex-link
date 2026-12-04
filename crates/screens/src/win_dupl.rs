@@ -109,9 +109,7 @@ pub fn display_frame(device: &str, max_width: u32) -> Option<Frame> {
         *live = Some(match Duplication::open(device) {
             Ok(d) => Live::Running(Box::new(d)),
             Err(error) => {
-                eprintln!(
-                    "[capture] desktop duplication of {device} unavailable, using GDI: {error:#}"
-                );
+                eprintln!("[capture] desktop duplication of {device} unavailable, using GDI: {error:#}");
                 Live::Failed(Instant::now())
             }
         });

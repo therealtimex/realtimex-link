@@ -349,24 +349,16 @@ mod tests {
         let set = |issuer: Value, fetched_at: i64| {
             Some(json!({ "keys": [{ "kid": "k1" }], "fetchedAt": fetched_at, "issuer": issuer }))
         };
-        assert!(kept_keys(set(json!(API), now), API, now)
-            .get("keys")
-            .is_some());
+        assert!(kept_keys(set(json!(API), now), API, now).get("keys").is_some());
         // Another issuer's set, or one kept before issuers were recorded, is not used.
-        assert_eq!(
-            kept_keys(set(json!("https://other.example"), now), API, now),
-            json!({})
-        );
+        assert_eq!(kept_keys(set(json!("https://other.example"), now), API, now), json!({}));
         assert_eq!(kept_keys(set(Value::Null, now), API, now), json!({}));
         // Not older than 72 hours, even when the Marketplace can't be reached.
         let hour = 60 * 60 * 1000;
         assert!(kept_keys(set(json!(API), now - 71 * hour), API, now)
             .get("keys")
             .is_some());
-        assert_eq!(
-            kept_keys(set(json!(API), now - 73 * hour), API, now),
-            json!({})
-        );
+        assert_eq!(kept_keys(set(json!(API), now - 73 * hour), API, now), json!({}));
         assert_eq!(kept_keys(None, API, now), json!({}));
     }
 
@@ -381,12 +373,7 @@ mod tests {
         let mut local = claims("j8");
         local["iss"] = json!("http://127.0.0.1:9");
         assert!(verifier
-            .verify(
-                &f.store,
-                &token(&f.pair, local),
-                "APP",
-                "http://127.0.0.1:9"
-            )
+            .verify(&f.store, &token(&f.pair, local), "APP", "http://127.0.0.1:9")
             .await
             .is_none());
     }

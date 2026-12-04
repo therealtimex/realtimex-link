@@ -1115,10 +1115,7 @@ mod tests {
         );
         // Another failure (a locked screen) is not a lost display.
         let mut reported = false;
-        assert_eq!(
-            lost_display(&shown, &mut reported, &anyhow!("locked")),
-            None
-        );
+        assert_eq!(lost_display(&shown, &mut reported, &anyhow!("locked")), None);
         assert!(!reported);
         // The primary (no display named) is never reported.
         assert_eq!(lost_display(&None, &mut false, &gone()), None);
