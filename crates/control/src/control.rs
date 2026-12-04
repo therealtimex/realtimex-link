@@ -59,6 +59,15 @@
 //!     `peer_display`)
 //! ```
 //!
+//! `health` (realtimex-link#17) is answered at once, never through `start`: whether each live
+//! view connected, and how long ago this loop last answered its frame request. rtx-linkd ends a
+//! helper whose views stopped getting frames, which a liveness check alone doesn't see.
+//!
+//! ```text
+//! {"id":20,"op":"health"} -> {"id":20,"ok":true,"peers":[{"session":1,"connected":true,
+//!     "ageMs":4100,"connectedMs":3900,"frameAgeMs":40}]}   (frameAgeMs null before the first)
+//! ```
+//!
 //! Errors answer `{"id":..,"ok":false,"error":"…"}`, with a `"code"` when the server can say
 //! what to do about it ([`platform::InputError`], e.g. `input-blocked` on Windows). Pointer
 //! coordinates are pixels of the latest screenshot of that display, mapped onto it.
@@ -66,7 +75,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -124,6 +133,8 @@ struct Controller {
     held_codes: Vec<&'static PhysicalKey>,
     /// Open WebRTC live views by session number.
     peers: HashMap<u64, Peer>,
+    /// Each open live view's health, for `health` (realtimex-link#17).
+    views: HashMap<u64, ViewHealth>,
     next_peer: u64,
     to_main: Sender<Msg>,
     /// The accessibility runner (ax.rs, realtimex-ai-app#3055 §2.2).
@@ -132,6 +143,27 @@ struct Controller {
     /// input. A permissions check never makes it: on macOS that connection puts the helper in
     /// the Dock for a moment (it lives inside an app bundle), and checks run often.
     window_server: bool,
+}
+
+/// A live view as `health` reports it (realtimex-link#17).
+struct ViewHealth {
+    opened: Instant,
+    connected: Option<Instant>,
+    /// When this loop last answered the view's frame request.
+    last_frame: Option<Instant>,
+}
+
+impl ViewHealth {
+    fn json(&self, session: u64, now: Instant) -> Value {
+        let ms = |at: Instant| now.saturating_duration_since(at).as_millis() as u64;
+        json!({
+            "session": session,
+            "connected": self.connected.is_some(),
+            "ageMs": ms(self.opened),
+            "connectedMs": self.connected.map(ms),
+            "frameAgeMs": self.last_frame.map(ms),
+        })
+    }
 }
 
 /// What the control loop waits for: a request line, stdin closing, a peer session, or the
@@ -586,6 +618,14 @@ impl Controller {
                 });
                 let (handle, answer) = peer::start(session, sdp, options, to_main_tx)?;
                 self.peers.insert(session, handle);
+                self.views.insert(
+                    session,
+                    ViewHealth {
+                        opened: Instant::now(),
+                        connected: None,
+                        last_frame: None,
+                    },
+                );
                 Ok(json!({ "session": session, "sdp": answer }))
             }
             "peer_send" => {
@@ -600,6 +640,7 @@ impl Controller {
             "peer_close" => {
                 let session = request["session"].as_u64().unwrap_or(0);
                 self.peers.remove(&session);
+                self.views.remove(&session);
                 Ok(json!({}))
             }
             // Another display for a live view (realtimex-link#12): its next frames show it.
@@ -923,6 +964,7 @@ pub fn run() -> Result<()> {
         held_buttons: Vec::new(),
         held_codes: Vec::new(),
         peers: HashMap::new(),
+        views: HashMap::new(),
         next_peer: 0,
         to_main: to_main.clone(),
         ax: crate::ax::Ax::default(),
@@ -980,6 +1022,7 @@ pub fn run() -> Result<()> {
                 // Release held keys and buttons and end the live views before exiting, as when
                 // stdin closes.
                 controller.peers.clear();
+                controller.views.clear();
                 controller.end_session();
                 crate::ax::kill_running();
                 return Err(stalled.into());
@@ -1011,6 +1054,12 @@ pub fn run() -> Result<()> {
         };
         let id = request["id"].clone();
         let op = request["op"].as_str().unwrap_or("");
+        // realtimex-link#17: answered here, before anything that could start a session.
+        if op == "health" {
+            let reply = controller.health();
+            write_line(&mut out, &response(id, Ok(reply)));
+            continue;
+        }
         // Accessibility calls run on a worker thread and answer later, by id (ax.rs).
         if op == "ax" {
             // A tree read shows what is behind the lock screen, which a screenshot can't (§2.2).
@@ -1116,10 +1165,23 @@ fn error_code(error: &anyhow::Error) -> Option<&'static str> {
 }
 
 impl Controller {
+    /// `health`: each open live view's state (realtimex-link#17).
+    fn health(&self) -> Value {
+        let now = Instant::now();
+        let mut sessions: Vec<&u64> = self.views.keys().collect();
+        sessions.sort();
+        let peers: Vec<Value> = sessions
+            .into_iter()
+            .map(|session| self.views[session].json(*session, now))
+            .collect();
+        json!({ "peers": peers })
+    }
+
     /// A peer session's request (a frame) or report (DataChannel text, state).
     fn on_peer(&mut self, event: ToMain, out: &mut impl Write) {
         match event {
             ToMain::Frame {
+                session,
                 max_width,
                 display,
                 reply,
@@ -1134,6 +1196,9 @@ impl Controller {
                 });
                 let frame = self.note_capture(frame);
                 let _ = reply.send(peer::SessionIn::Frame(frame));
+                if let Some(view) = self.views.get_mut(&session) {
+                    view.last_frame = Some(Instant::now());
+                }
             }
             ToMain::DisplayLost {
                 session,
@@ -1150,6 +1215,11 @@ impl Controller {
             ToMain::State { session, state } => {
                 if state == "closed" {
                     self.peers.remove(&session);
+                    self.views.remove(&session);
+                } else if state == "connected" {
+                    if let Some(view) = self.views.get_mut(&session) {
+                        view.connected.get_or_insert_with(Instant::now);
+                    }
                 }
                 write_line(
                     out,

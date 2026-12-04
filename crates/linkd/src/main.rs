@@ -6,6 +6,9 @@
 // The glibc 2.34 floor on Linux (no code to call).
 use rtx_glibc_compat as _;
 
+// First: its logln! is used by every module below.
+#[macro_use]
+mod logfile;
 mod actions;
 mod appkey;
 mod artifacts;
@@ -113,7 +116,49 @@ fn main() {
         .block_on(run());
 }
 
+/// realtimex-link#17: the log file, and its first line saying how this daemon was started.
+fn start_log(args: &[String], data_dir: &std::path::Path, version: &str) {
+    let standard = paths::same_folder(data_dir, &paths::default_data_dir(), std::env::consts::OS);
+    let path = logfile::path_for(data_dir, standard);
+    if let Err(error) = logfile::open(&path) {
+        logln!("[link] no log file at {}: {error}", path.display());
+    }
+    logfile::install_panic_hook();
+    let parent = logfile::parent_pid();
+    logln!(
+        "linkd {version} start pid={} ppid={parent} parent={} launched-by={} exe={} data_dir={}",
+        std::process::id(),
+        logfile::process_name(parent),
+        logfile::launched_by(arg_value(args, "--launched-by").as_deref()),
+        std::env::current_exe().map(|exe| exe.display().to_string()).unwrap_or_default(),
+        data_dir.display(),
+    );
+}
+
+/// realtimex-link#17: fds this daemon inherited (RealTimeX's Electron hands down its shared-memory
+/// files) are closed in the processes it starts, so a long-lived rtx-control doesn't keep them.
+#[cfg(unix)]
+fn close_inherited_on_exec() {
+    let dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let fds: Vec<i32> = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in fds {
+        // SAFETY: fcntl on an fd number; one that closed meanwhile just fails.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 async fn run() {
+    #[cfg(unix)]
+    close_inherited_on_exec();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // TLS for the relay (relay.rs) with one crypto provider, chosen here.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -202,7 +247,8 @@ async fn run() {
             std::process::exit(EXIT_SERVICE_RUNS_IT);
         }
     }
-    let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line: &str| eprintln!("{line}"));
+    start_log(&args, &data_dir, &version);
+    let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line: &str| logln!("{line}"));
     let started = daemon::start(daemon::Options {
         data_dir,
         version: version.clone(),
@@ -273,7 +319,7 @@ fn hand_over_to_the_service(daemon: &daemon::Daemon, data_dir: PathBuf) {
                 .and_then(Result::ok)
                 .flatten();
             if unattended::yields(reply.as_ref()) {
-                eprintln!("[unattended] Link's service runs this folder again: stepping aside");
+                logln!("[unattended] Link's service runs this folder again: stepping aside");
                 shutdown.notify_one();
                 return;
             }

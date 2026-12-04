@@ -230,6 +230,7 @@ impl Supervisor {
             .arg("--data-dir")
             .arg(&folder)
             .args(["--supervised-fd", "3"])
+            .args(["--launched-by", "launchd"])
             .env_clear()
             .envs(policy::owner_environment(&owner.home, &owner.name))
             .current_dir("/")

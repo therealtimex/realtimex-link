@@ -322,7 +322,8 @@ fn supervision_state() -> Value {
 
 fn remote_control(backend: &crate::backend::Backend) -> Value {
     let (available, reason) = backend.availability();
-    json!({ "available": available, "reason": reason })
+    // realtimex-link#17: whether its helper runs and answers, and how often it was ended.
+    json!({ "available": available, "reason": reason, "helper": backend.helper_state() })
 }
 
 type Answer = ApiResult<Json<Value>>;

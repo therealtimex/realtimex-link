@@ -204,8 +204,15 @@ impl Api {
         }
         let binary = daemon_binary().ok_or_else(|| anyhow!(t("errors.daemonMissing")))?;
         let mut command = Command::new(binary);
+        // Said on linkd's first log line (realtimex-link#17).
+        let launched_by = if std::env::args().any(|arg| arg == "--background") {
+            "link-background"
+        } else {
+            "link-window"
+        };
         command
             .args(instance_args())
+            .args(["--launched-by", launched_by])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

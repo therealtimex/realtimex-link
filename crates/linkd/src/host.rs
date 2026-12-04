@@ -33,7 +33,9 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// Several hosts can share a machine (the installed app and a dev build): each takes the first
 /// free port; controllers scan the same range.
 pub const PORT_RANGE: u16 = 10;
-const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the Tailscale watcher asks the CLI again (realtimex-ai-app#3654). The CLI is never
+/// asked on a request's path: a person's own `tailscale` can hang for seconds.
+const TAILSCALE_INTERVAL: Duration = Duration::from_secs(15);
 pub const NEW_COMPUTER_POLICIES: [&str; 3] = ["ask", "own-account", "password-only"];
 const DEFAULT_NEW_COMPUTER_POLICY: &str = "ask";
 /// A saved client's first request after this long without one is a new session (ADR-2611 §3).
@@ -75,6 +77,8 @@ struct State {
     last_error: Option<String>,
     helper_error: Option<String>,
     tailscale: Option<Tailnet>,
+    /// Whether the Tailscale watcher has answered once: until then `tailscale` is unknown.
+    tailscale_checked: bool,
     listening: Option<String>,
     port: u16,
     session: Option<Value>,
@@ -121,6 +125,8 @@ pub struct Host {
     pub updater: Arc<crate::update::Updater>,
     identity: IdentityVerifier,
     reconciling: tokio::sync::Mutex<()>,
+    /// Asks the Tailscale watcher to check now instead of at its next tick.
+    tailscale_poke: tokio::sync::Notify,
     last_active: Mutex<HashMap<String, i64>>,
     permissions: Mutex<Option<(std::time::Instant, Value)>>,
     base_port: u16,
@@ -198,6 +204,7 @@ impl Host {
                     last_error: None,
                     helper_error: None,
                     tailscale: None,
+                    tailscale_checked: false,
                     listening: None,
                     port: base_port,
                     session: None,
@@ -209,6 +216,7 @@ impl Host {
                 updater: crate::update::Updater::new(me.clone()),
                 identity: IdentityVerifier::new(),
                 reconciling: tokio::sync::Mutex::new(()),
+                tailscale_poke: tokio::sync::Notify::new(),
                 last_active: Mutex::new(HashMap::new()),
                 permissions: Mutex::new(None),
                 base_port,
@@ -854,14 +862,29 @@ impl Host {
     }
 
     /// Turning incoming control off closes the listener and ends any session at once.
+    ///
+    /// realtimex-ai-app#3654: the answer never waits for the listener. The same value changes
+    /// nothing (RealTimeX turns it on before every viewer sign-in); a change starts reconcile in
+    /// the background, and `/v1/host/status` shows where it got to.
     pub async fn set_allow_incoming(&self, allow: bool) -> Result<(), ApiError> {
+        if self.state().allow_incoming == allow {
+            return Ok(());
+        }
         self.state().allow_incoming = allow;
         self.save_settings()?;
         if !allow {
             self.end_hosting().await;
         }
-        self.reconcile().await;
+        self.tailscale_poke.notify_one();
+        self.spawn_reconcile();
         Ok(())
+    }
+
+    /// reconcile() in the background, so a local API answer never waits for it.
+    fn spawn_reconcile(&self) {
+        if let Some(host) = self.me.upgrade() {
+            tokio::spawn(async move { host.reconcile().await });
+        }
     }
 
     /// "Keep RealTimeX Link running" (realtimex-ai-app#2836). Off: the relay stops (nothing
@@ -887,7 +910,8 @@ impl Host {
         if !on {
             self.end_hosting().await;
         }
-        self.reconcile().await;
+        self.tailscale_poke.notify_one();
+        self.spawn_reconcile();
         self.relay.wake();
         (self.log)(if on {
             "[link] RealTimeX Link is kept running"
@@ -1078,39 +1102,59 @@ impl Host {
                 tokio::time::sleep(Duration::from_secs(60 * 60)).await;
             }
         });
+        self.watch_tailscale();
+    }
+
+    /// The one owner of `tailscale::detect()` (realtimex-ai-app#3654): it asks the CLI every
+    /// TAILSCALE_INTERVAL, or at once when poked, one check at a time, keeps the answer in the
+    /// state and reconciles. Nothing else waits for the CLI.
+    fn watch_tailscale(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(RECHECK_INTERVAL).await;
+                let tailnet = tailscale::detect().await;
                 let Some(host) = weak.upgrade() else { return };
                 if host.state().stopped {
                     return;
                 }
+                {
+                    let mut state = host.state();
+                    state.tailscale = tailnet;
+                    state.tailscale_checked = true;
+                }
+                // Also the retry for a listener that failed to start (as the old 60 s recheck):
+                // with nothing to change, reconcile returns at once.
                 host.reconcile().await;
+                tokio::select! {
+                    _ = tokio::time::sleep(TAILSCALE_INTERVAL) => {}
+                    _ = host.tailscale_poke.notified() => {}
+                }
             }
         });
     }
 
-    /// Follow Tailscale: listen on its address, move if it changes, wait if it is down.
+    /// Follow Tailscale: listen on its address, move if it changes, wait if it is down. It reads
+    /// the watcher's last answer and never runs the CLI itself (realtimex-ai-app#3654).
     pub async fn reconcile(&self) {
         let _one = self.reconciling.lock().await;
         if self.state().stopped {
             return;
         }
         // Development and tests: listen on this address instead of Tailscale's.
-        let tailnet = match std::env::var("RTX_LINKD_LISTEN_ADDRESS")
+        if let Some(address) = std::env::var("RTX_LINKD_LISTEN_ADDRESS")
             .ok()
             .filter(|a| !a.is_empty())
         {
-            Some(address) => Some(Tailnet {
+            let mut state = self.state();
+            state.tailscale = Some(Tailnet {
                 address,
                 dns_name: None,
-            }),
-            None => tailscale::detect().await,
-        };
+            });
+            state.tailscale_checked = true;
+        }
         let address = {
-            let mut state = self.state();
-            state.tailscale = tailnet.clone();
+            let state = self.state();
+            let tailnet = state.tailscale.clone();
             if state.allow_incoming && state.keep_running {
                 tailnet.map(|t| t.address)
             } else {
@@ -1336,6 +1380,8 @@ impl Host {
             "unsupported"
         } else if state.last_error.is_some() || state.helper_error.is_some() {
             "error"
+        } else if !state.tailscale_checked {
+            "starting"
         } else if state.tailscale.is_none() {
             "waiting-tailscale"
         } else if state.listening.is_none() {
@@ -1404,6 +1450,9 @@ impl Host {
         if let Some(error) = &state.last_error {
             return format!("Error: {error}");
         }
+        if !state.tailscale_checked {
+            return "Starting: looking for Tailscale".into();
+        }
         if state.tailscale.is_none() {
             return "Waiting for Tailscale: install it and sign in on this machine".into();
         }
@@ -1452,6 +1501,8 @@ impl Host {
             "publicExposure": "Not available yet",
             "desktop": desktop_label(self.backend.available()),
             "session": if in_use { "Active: an agent is connected" } else { "Idle" },
+            // realtimex-link#17: the remote-control helper's own state.
+            "helper": self.backend.helper_state(),
             "passwordChangedAt": state.password_changed_at.clone().unwrap_or_default(),
             "clients": if clients.is_empty() { "No clients yet".to_string() } else { clients.iter().map(describe).collect::<Vec<_>>().join("; ") },
             "updatedAt": iso_now(),
@@ -1594,6 +1645,39 @@ pub(crate) fn language_tag(tag: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// realtimex-ai-app#3654: a person's own `tailscale` CLI can hang for seconds. Settings and
+    /// reconcile never run it: only the watcher does. The same Allow value changes nothing.
+    #[tokio::test]
+    async fn settings_and_reconcile_never_wait_for_tailscale() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::with_detected(crate::backend::Detected {
+            binary: None,
+            reason: None,
+            code: None,
+        });
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let secrets = SecretBox::new(dir.path());
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
+        let host = Host::new(store.clone(), secrets, backend, 0, log);
+        host.state().stopped = false;
+        let before = tailscale::DETECTS.with(|count| count.get());
+        let started = std::time::Instant::now();
+        host.set_allow_incoming(true).await.unwrap();
+        assert!(host.settings().allow_incoming);
+        // Saved once; the second, unchanged call doesn't save again.
+        store.set(keys::SETTINGS, &json!({})).unwrap();
+        host.set_allow_incoming(true).await.unwrap();
+        assert_eq!(store.get(keys::SETTINGS), Some(json!({})));
+        host.reconcile().await;
+        tokio::task::yield_now().await;
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        assert_eq!(tailscale::DETECTS.with(|count| count.get()), before);
+        // Before the watcher's first answer, Tailscale is unknown, not missing.
+        assert!(!host.state().tailscale_checked);
+        host.set_allow_incoming(false).await.unwrap();
+        assert!(!host.settings().allow_incoming);
+    }
 
     #[test]
     fn language_is_a_tag_realtimex_or_settings_set_and_system_by_default() {

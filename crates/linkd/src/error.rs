@@ -387,7 +387,7 @@ impl From<anyhow::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status >= 500 {
-            eprintln!("[remote-control] {}", self.message);
+            logln!("[remote-control] {}", self.message);
         }
         let mut body = self.body();
         if let (Some(serde_json::Value::Object(details)), Some(fields)) =
