@@ -74,9 +74,13 @@ fn desktop_name(desktop: HDESK) -> Option<String> {
 /// those can't even be opened, which counts as not.
 pub fn input_desktop_is_default() -> bool {
     // SAFETY: a handle this function opens and closes.
-    let Ok(desktop) =
-        (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001)) })
-    else {
+    let Ok(desktop) = (unsafe {
+        OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(0x0001),
+        )
+    }) else {
         return false;
     };
     let name = desktop_name(desktop);

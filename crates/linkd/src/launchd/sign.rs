@@ -34,8 +34,17 @@ mod platform {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRelease(object: CFTypeRef);
-        fn CFStringCreateWithCString(allocator: CFTypeRef, text: *const c_char, encoding: u32) -> CFTypeRef;
-        fn CFStringGetCString(text: CFTypeRef, buffer: *mut c_char, size: isize, encoding: u32) -> bool;
+        fn CFStringCreateWithCString(
+            allocator: CFTypeRef,
+            text: *const c_char,
+            encoding: u32,
+        ) -> CFTypeRef;
+        fn CFStringGetCString(
+            text: CFTypeRef,
+            buffer: *mut c_char,
+            size: isize,
+            encoding: u32,
+        ) -> bool;
         fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: isize) -> CFTypeRef;
         fn CFDictionaryCreate(
             allocator: CFTypeRef,
@@ -55,14 +64,22 @@ mod platform {
     #[link(name = "Security", kind = "framework")]
     extern "C" {
         fn SecCodeCopySelf(flags: u32, code: *mut CFTypeRef) -> i32;
-        fn SecCodeCopySigningInformation(code: CFTypeRef, flags: u32, information: *mut CFTypeRef) -> i32;
+        fn SecCodeCopySigningInformation(
+            code: CFTypeRef,
+            flags: u32,
+            information: *mut CFTypeRef,
+        ) -> i32;
         fn SecCodeCopyGuestWithAttributes(
             host: CFTypeRef,
             attributes: CFTypeRef,
             flags: u32,
             guest: *mut CFTypeRef,
         ) -> i32;
-        fn SecRequirementCreateWithString(text: CFTypeRef, flags: u32, requirement: *mut CFTypeRef) -> i32;
+        fn SecRequirementCreateWithString(
+            text: CFTypeRef,
+            flags: u32,
+            requirement: *mut CFTypeRef,
+        ) -> i32;
         fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, requirement: CFTypeRef) -> i32;
         static kSecCodeInfoTeamIdentifier: CFTypeRef;
         static kSecGuestAttributeAudit: CFTypeRef;
@@ -97,8 +114,11 @@ mod platform {
                 return None;
             }
             let mut buffer = [0 as c_char; 256];
-            CFStringGetCString(text, buffer.as_mut_ptr(), buffer.len() as isize, UTF8)
-                .then(|| CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned())
+            CFStringGetCString(text, buffer.as_mut_ptr(), buffer.len() as isize, UTF8).then(|| {
+                CStr::from_ptr(buffer.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            })
         }
     }
 
@@ -115,11 +135,15 @@ mod platform {
                 }
                 let code = Owned::new(code)?;
                 let mut information: CFTypeRef = std::ptr::null();
-                if SecCodeCopySigningInformation(code.0, SIGNING_INFORMATION, &mut information) != 0 {
+                if SecCodeCopySigningInformation(code.0, SIGNING_INFORMATION, &mut information) != 0
+                {
                     return None;
                 }
                 let information = Owned::new(information)?;
-                let team = rust_string(CFDictionaryGetValue(information.0, kSecCodeInfoTeamIdentifier))?;
+                let team = rust_string(CFDictionaryGetValue(
+                    information.0,
+                    kSecCodeInfoTeamIdentifier,
+                ))?;
                 crate::update::codesign_requirement(&team).map(|_| team)
             }
         })
@@ -137,7 +161,8 @@ mod platform {
         let status = |status: i32| if status == 0 { Ok(()) } else { Err(status) };
         // SAFETY: CF objects made here and released on drop; the token's bytes are copied.
         unsafe {
-            let Some(token) = Owned::new(CFDataCreate(std::ptr::null(), audit_token.as_ptr(), 32)) else {
+            let Some(token) = Owned::new(CFDataCreate(std::ptr::null(), audit_token.as_ptr(), 32))
+            else {
                 return Err(NOT_CHECKED);
             };
             let keys = [kSecGuestAttributeAudit];
@@ -153,12 +178,23 @@ mod platform {
                 return Err(NOT_CHECKED);
             };
             let mut guest: CFTypeRef = std::ptr::null();
-            status(SecCodeCopyGuestWithAttributes(std::ptr::null(), attributes.0, 0, &mut guest))?;
-            let Some(guest) = Owned::new(guest) else { return Err(NOT_CHECKED) };
-            let Some(text) = cf_string(requirement) else { return Err(NOT_CHECKED) };
+            status(SecCodeCopyGuestWithAttributes(
+                std::ptr::null(),
+                attributes.0,
+                0,
+                &mut guest,
+            ))?;
+            let Some(guest) = Owned::new(guest) else {
+                return Err(NOT_CHECKED);
+            };
+            let Some(text) = cf_string(requirement) else {
+                return Err(NOT_CHECKED);
+            };
             let mut compiled: CFTypeRef = std::ptr::null();
             status(SecRequirementCreateWithString(text.0, 0, &mut compiled))?;
-            let Some(compiled) = Owned::new(compiled) else { return Err(NOT_CHECKED) };
+            let Some(compiled) = Owned::new(compiled) else {
+                return Err(NOT_CHECKED);
+            };
             // Flags 0: the code on disk is checked too, deliberately (M4).
             status(SecCodeCheckValidity(guest.0, 0, compiled.0))
         }

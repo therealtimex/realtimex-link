@@ -90,9 +90,8 @@ pub fn machine_dir() -> PathBuf {
 #[cfg(unix)]
 pub fn root_only(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        trusted_by_root(meta.file_type().is_symlink(), meta.uid(), meta.mode())
-    })
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| trusted_by_root(meta.file_type().is_symlink(), meta.uid(), meta.mode()))
 }
 
 /// [`root_only`]'s rule on its own, for the tests.
@@ -105,12 +104,21 @@ pub fn trusted_by_root(is_link: bool, uid: u32, mode: u32) -> bool {
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
     /// The machine's state, and whether the caller may change it.
-    Status { data_dir: PathBuf },
-    Enable { data_dir: PathBuf },
-    Disable { data_dir: PathBuf },
+    Status {
+        data_dir: PathBuf,
+    },
+    Enable {
+        data_dir: PathBuf,
+    },
+    Disable {
+        data_dir: PathBuf,
+    },
     /// macOS: a session bridge's hello (launchd.rs), its bundle version and whether its session
     /// has the console. The supervisor hands the connection to the owner's daemon.
-    Bridge { version: String, on_console: bool },
+    Bridge {
+        version: String,
+        on_console: bool,
+    },
 }
 
 /// The service's answer, a JSON line. `code` is set when it refused.
@@ -191,7 +199,10 @@ pub fn yields(reply: Option<&Reply>) -> bool {
     reply.is_some_and(|reply| {
         reply.enabled
             && reply.code.is_none()
-            && reply.idle.as_deref().is_none_or(|idle| idle == OWNER_DAEMON_RUNNING)
+            && reply
+                .idle
+                .as_deref()
+                .is_none_or(|idle| idle == OWNER_DAEMON_RUNNING)
     })
 }
 
@@ -202,7 +213,10 @@ pub static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// off (nothing is installed until it is turned on; consult §2: anyone may ask an admin);
 /// on Windows, that the service is missing.
 pub fn no_service() -> Option<Reply> {
-    cfg!(target_os = "macos").then(|| Reply { can_change: true, ..Reply::default() })
+    cfg!(target_os = "macos").then(|| Reply {
+        can_change: true,
+        ..Reply::default()
+    })
 }
 
 /// GET /v1/unattended's body (contract §6). Off where it isn't supported.
@@ -252,7 +266,12 @@ pub fn ask(request: &Request) -> anyhow::Result<Option<Reply>> {
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     let stream = match std::os::unix::net::UnixStream::connect(MACOS_SOCKET) {
         Ok(stream) => stream,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
             return Ok(None)
         }
         Err(error) => return Err(error.into()),
@@ -310,7 +329,11 @@ mod tests {
         assert_eq!(Config::load(&dir), on);
         assert!(on.runs(Path::new("/home/a/.config/realtimex-link")));
         assert!(!on.runs(Path::new("/home/b/.config/realtimex-link")));
-        assert!(!Config { enabled: false, ..on }.runs(Path::new("/home/a/.config/realtimex-link")));
+        assert!(!Config {
+            enabled: false,
+            ..on
+        }
+        .runs(Path::new("/home/a/.config/realtimex-link")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -330,7 +353,8 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), mac);
         let windows: Config =
-            serde_json::from_str(r#"{"enabled":true,"ownerSid":"S-1-5-21-1","dataDir":"C:/x"}"#).unwrap();
+            serde_json::from_str(r#"{"enabled":true,"ownerSid":"S-1-5-21-1","dataDir":"C:/x"}"#)
+                .unwrap();
         assert_eq!(windows.owner_uid, None);
         assert_eq!(
             serde_json::to_string(&windows).unwrap(),
@@ -351,7 +375,10 @@ mod tests {
 
     #[test]
     fn a_bridge_says_hello_with_its_version() {
-        let hello = Request::Bridge { version: "0.3.1".into(), on_console: true };
+        let hello = Request::Bridge {
+            version: "0.3.1".into(),
+            on_console: true,
+        };
         assert_eq!(
             serde_json::to_string(&hello).unwrap(),
             r#"{"op":"bridge","version":"0.3.1","onConsole":true}"#
@@ -360,7 +387,9 @@ mod tests {
 
     #[test]
     fn pipe_lines_name_their_op_and_folder() {
-        let request = Request::Enable { data_dir: PathBuf::from("C:/Users/a/AppData/Roaming/RealTimeX Link") };
+        let request = Request::Enable {
+            data_dir: PathBuf::from("C:/Users/a/AppData/Roaming/RealTimeX Link"),
+        };
         let line = serde_json::to_string(&request).unwrap();
         assert_eq!(
             line,
@@ -369,7 +398,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
         assert!(serde_json::from_str::<Request>(r#"{"op":"format-disk"}"#).is_err());
         let reply: Reply = serde_json::from_str(r#"{"enabled":true,"canChange":true}"#).unwrap();
-        assert_eq!(serde_json::to_string(&reply).unwrap(), r#"{"enabled":true,"canChange":true}"#);
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"enabled":true,"canChange":true}"#
+        );
     }
 
     #[test]
@@ -391,14 +423,24 @@ mod tests {
 
     #[test]
     fn a_per_user_daemon_yields_only_to_a_service_running_its_folder() {
-        let running = Reply { enabled: true, can_change: true, ..Reply::default() };
+        let running = Reply {
+            enabled: true,
+            can_change: true,
+            ..Reply::default()
+        };
         assert!(yields(Some(&running)));
         assert!(!yields(None));
         assert!(!yields(Some(&Reply::default())));
-        let idle = Reply { idle: Some(PROFILE_UNAVAILABLE.into()), ..running.clone() };
+        let idle = Reply {
+            idle: Some(PROFILE_UNAVAILABLE.into()),
+            ..running.clone()
+        };
         assert!(!yields(Some(&idle)));
         // The service waits for this very daemon's folder: it steps aside (QA of !12).
-        let waiting = Reply { idle: Some(OWNER_DAEMON_RUNNING.into()), ..running.clone() };
+        let waiting = Reply {
+            idle: Some(OWNER_DAEMON_RUNNING.into()),
+            ..running.clone()
+        };
         assert!(yields(Some(&waiting)));
         assert!(!yields(Some(&Reply::refused("io", "broken"))));
     }
@@ -414,11 +456,22 @@ mod tests {
         let missing = body(true, None);
         assert_eq!(missing["serviceInstalled"], false);
         assert!(missing.get("reason").is_none());
-        let admin = Reply { enabled: true, can_change: true, ..Reply::default() };
+        let admin = Reply {
+            enabled: true,
+            can_change: true,
+            ..Reply::default()
+        };
         let on = body(true, Some(&admin));
-        assert_eq!((on["enabled"].clone(), on["canChange"].clone()), (json!(true), json!(true)));
+        assert_eq!(
+            (on["enabled"].clone(), on["canChange"].clone()),
+            (json!(true), json!(true))
+        );
         assert!(on.get("reason").is_none());
-        let standard = Reply { enabled: false, can_change: false, ..Reply::default() };
+        let standard = Reply {
+            enabled: false,
+            can_change: false,
+            ..Reply::default()
+        };
         let badge = body(true, Some(&standard));
         assert_eq!(badge["canChange"], false);
         assert_eq!(badge["reason"], OS_ADMIN_REQUIRED);
@@ -430,6 +483,9 @@ mod tests {
             ..Reply::default()
         };
         let idle = body(true, Some(&roaming));
-        assert_eq!((idle["enabled"].clone(), idle["reason"].clone()), (json!(true), json!(PROFILE_UNAVAILABLE)));
+        assert_eq!(
+            (idle["enabled"].clone(), idle["reason"].clone()),
+            (json!(true), json!(PROFILE_UNAVAILABLE))
+        );
     }
 }

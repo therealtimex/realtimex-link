@@ -8,8 +8,8 @@ use rtx_screens::x11;
 use self::wayland_input::WaylandInput;
 use self::x11_input::X11Input;
 use super::{Button, Frame, Shot};
-use crate::displays::Display;
 use crate::codes::PhysicalKey;
+use crate::displays::Display;
 
 /// Whether the screen is locked, from GNOME and logind over D-Bus (realtimex-ai-app#3055).
 mod lock;
@@ -85,7 +85,12 @@ impl Input {
     }
 
     /// Only Wayland takes screenshots through input (`screenshot_needs_input`).
-    pub fn screenshot(&mut self, max_width: u32, live: bool, display: Option<&str>) -> Result<Shot> {
+    pub fn screenshot(
+        &mut self,
+        max_width: u32,
+        live: bool,
+        display: Option<&str>,
+    ) -> Result<Shot> {
         match self {
             Self::Wayland(input) => input.screenshot(max_width, live, display),
             Self::X11(_) => x11::capture_display_on(display, max_width),

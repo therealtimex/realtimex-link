@@ -50,7 +50,10 @@ impl Bridge {
     fn send(&self, value: serde_json::Value) -> std::io::Result<()> {
         let mut text = value.to_string();
         text.push('\n');
-        self.stream.lock().unwrap_or_else(|p| p.into_inner()).write_all(text.as_bytes())
+        self.stream
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .write_all(text.as_bytes())
     }
 
     fn status(&self) -> Status {
@@ -63,7 +66,9 @@ pub fn start(fd: RawFd) {
     std::thread::spawn(move || loop {
         match os::recv_with_fd(fd) {
             Ok(Some((Some(connection), hello))) => register(connection, &hello),
-            Ok(Some((None, _))) => logln!("[unattended] a message from the supervisor without a connection"),
+            Ok(Some((None, _))) => {
+                logln!("[unattended] a message from the supervisor without a connection")
+            }
             // The supervisor is gone: so is the reason to run.
             Ok(None) | Err(_) => {
                 logln!("[unattended] the supervisor closed its connection: stopping");
@@ -81,15 +86,30 @@ fn register(connection: OwnedFd, hello: &[u8]) {
     if stream.set_read_timeout(None).is_err() || stream.set_nonblocking(false).is_err() {
         return;
     }
-    let Ok(writer) = stream.try_clone() else { return };
+    let Ok(writer) = stream.try_clone() else {
+        return;
+    };
     let bridge = Arc::new(Bridge {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
-        uid: hello.get("uid").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) as u32,
-        login_window: hello.get("loginWindow").and_then(|v| v.as_bool()).unwrap_or(false),
-        version: hello.get("version").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        uid: hello
+            .get("uid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::MAX) as u32,
+        login_window: hello
+            .get("loginWindow")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        version: hello
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
         stream: Mutex::new(writer),
         status: Mutex::new(Status {
-            on_console: hello.get("onConsole").and_then(|v| v.as_bool()).unwrap_or(false),
+            on_console: hello
+                .get("onConsole")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             secure_input: false,
         }),
         waiting: Mutex::new(None),
@@ -99,8 +119,11 @@ fn register(connection: OwnedFd, hello: &[u8]) {
     let ours = env!("CARGO_PKG_VERSION");
     if bridge.version != ours {
         let root = crate::install::plist_version(
-            &std::fs::read_to_string(format!("{}/Contents/Info.plist", crate::launchd::plist::ROOT_APP))
-                .unwrap_or_default(),
+            &std::fs::read_to_string(format!(
+                "{}/Contents/Info.plist",
+                crate::launchd::plist::ROOT_APP
+            ))
+            .unwrap_or_default(),
         );
         if root.as_deref() == Some(ours) {
             let _ = bridge.send(serde_json::json!({"op": "exit"}));
@@ -109,7 +132,9 @@ fn register(connection: OwnedFd, hello: &[u8]) {
     }
     logln!(
         "[unattended] a bridge for uid {} (login window: {}, version {})",
-        bridge.uid, bridge.login_window, bridge.version
+        bridge.uid,
+        bridge.login_window,
+        bridge.version
     );
     bridges().push(bridge.clone());
     std::thread::spawn(move || read(bridge, stream));
@@ -137,8 +162,14 @@ fn read(bridge: Arc<Bridge>, stream: UnixStream) {
             match message.get("op").and_then(|op| op.as_str()) {
                 Some("status") => {
                     *bridge.status.lock().unwrap_or_else(|p| p.into_inner()) = Status {
-                        on_console: message.get("onConsole").and_then(|v| v.as_bool()).unwrap_or(false),
-                        secure_input: message.get("secureInput").and_then(|v| v.as_bool()).unwrap_or(false),
+                        on_console: message
+                            .get("onConsole")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        secure_input: message
+                            .get("secureInput")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
                     };
                 }
                 Some("started") => {
@@ -147,13 +178,27 @@ fn read(bridge: Arc<Bridge>, stream: UnixStream) {
                     } else {
                         Ok(fds.remove(0))
                     };
-                    if let Some(waiting) = bridge.waiting.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    if let Some(waiting) = bridge
+                        .waiting
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
                         let _ = waiting.send(started);
                     }
                 }
                 Some("failed") => {
-                    let error = message.get("error").and_then(|v| v.as_str()).unwrap_or("failed").to_string();
-                    if let Some(waiting) = bridge.waiting.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let error = message
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed")
+                        .to_string();
+                    if let Some(waiting) = bridge
+                        .waiting
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
                         let _ = waiting.send(Err(error));
                     }
                 }
@@ -163,14 +208,23 @@ fn read(bridge: Arc<Bridge>, stream: UnixStream) {
     }
     logln!("[unattended] the bridge for uid {} went away", bridge.uid);
     bridges().retain(|other| other.id != bridge.id);
-    if let Some(waiting) = bridge.waiting.lock().unwrap_or_else(|p| p.into_inner()).take() {
+    if let Some(waiting) = bridge
+        .waiting
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
         let _ = waiting.send(Err("the session's bridge went away".into()));
     }
 }
 
 #[link(name = "SystemConfiguration", kind = "framework")]
 extern "C" {
-    fn SCDynamicStoreCopyConsoleUser(store: *const std::ffi::c_void, uid: *mut u32, gid: *mut u32) -> *const std::ffi::c_void;
+    fn SCDynamicStoreCopyConsoleUser(
+        store: *const std::ffi::c_void,
+        uid: *mut u32,
+        gid: *mut u32,
+    ) -> *const std::ffi::c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -227,9 +281,12 @@ pub fn via_job(op: &str) -> bool {
 /// Start the helper in the console's session, through its bridge.
 pub async fn spawn() -> std::io::Result<Spawned> {
     // The error is the code itself: backend.rs answers it as `no-session-bridge`.
-    let bridge = console_bridge().ok_or_else(|| std::io::Error::other(crate::unattended::NO_SESSION_BRIDGE))?;
+    let bridge = console_bridge()
+        .ok_or_else(|| std::io::Error::other(crate::unattended::NO_SESSION_BRIDGE))?;
     if bridge.version != env!("CARGO_PKG_VERSION") {
-        return Err(std::io::Error::other(crate::unattended::UNATTENDED_UPDATING));
+        return Err(std::io::Error::other(
+            crate::unattended::UNATTENDED_UPDATING,
+        ));
     }
     // SAFETY: a plain getter; the daemon runs as the owner.
     let owner = unsafe { libc::getuid() };
@@ -253,7 +310,9 @@ pub async fn spawn() -> std::io::Result<Spawned> {
     let stdin: Writer = Box::new(write);
     let stdout: Reader = Box::new(read);
     Ok(Spawned {
-        child: Child::Bridge(InSession { bridge: bridge.clone() }),
+        child: Child::Bridge(InSession {
+            bridge: bridge.clone(),
+        }),
         stdin,
         stdout,
         stderr: None,

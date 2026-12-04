@@ -38,8 +38,13 @@ pub fn set_supervised() {
 #[cfg(windows)]
 pub fn transfers_dir() -> Result<std::path::PathBuf, crate::error::ApiError> {
     use crate::error::ApiError;
-    let machine = trusted_dir()
-        .ok_or_else(|| ApiError::coded(503, "machine-dir-unsafe", "RealTimeX Link's ProgramData folder isn't safe to use"))?;
+    let machine = trusted_dir().ok_or_else(|| {
+        ApiError::coded(
+            503,
+            "machine-dir-unsafe",
+            "RealTimeX Link's ProgramData folder isn't safe to use",
+        )
+    })?;
     let session = crate::helper::console_session()
         .ok_or_else(|| ApiError::coded(409, "no-console", "Nobody is at this computer's screen"))?;
     let user = win::session_user(session).ok_or_else(|| {
@@ -94,7 +99,9 @@ pub fn ax_state_dir() -> Option<std::path::PathBuf> {
     let dir = base.join("SYSTEM");
     for path in [&base, &dir] {
         if let Err(error) = win::protect_dir(path) {
-            log_line(&format!("agent-desktop's state folder isn't safe to use: {error}"));
+            log_line(&format!(
+                "agent-desktop's state folder isn't safe to use: {error}"
+            ));
             return None;
         }
     }
@@ -139,7 +146,10 @@ static TRUSTED_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::R
 /// Link's ProgramData folder, when it is trusted.
 #[cfg(windows)]
 pub fn trusted_dir() -> Option<std::path::PathBuf> {
-    TRUSTED_DIR.read().unwrap_or_else(|p| p.into_inner()).clone()
+    TRUSTED_DIR
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
 }
 
 /// Make the folder trusted before anything reads or writes there (win::secure_tree): true when
@@ -158,7 +168,9 @@ pub fn prepare_machine_dir(dir: &std::path::Path) -> bool {
         }
         Err(error) => {
             *TRUSTED_DIR.write().unwrap_or_else(|p| p.into_inner()) = None;
-            log_line(&format!("Link's ProgramData folder isn't safe, so nothing there is used: {error}"));
+            log_line(&format!(
+                "Link's ProgramData folder isn't safe, so nothing there is used: {error}"
+            ));
             false
         }
     }
@@ -224,8 +236,8 @@ mod windows_service {
     use super::win::{self, Handle};
     use super::{log_line, ACTIVE};
     use crate::unattended::{
-        machine_dir, Config, Reply, Request, OS_ADMIN_REQUIRED, PIPE_NAME,
-        OWNER_DAEMON_RUNNING, PROFILE_UNAVAILABLE, SERVICE_NAME, STANDARD_ONLY,
+        machine_dir, Config, Reply, Request, OS_ADMIN_REQUIRED, OWNER_DAEMON_RUNNING, PIPE_NAME,
+        PROFILE_UNAVAILABLE, SERVICE_NAME, STANDARD_ONLY,
     };
 
     /// Who may use the pipe: SYSTEM and administrators fully, signed-in users to ask; never
@@ -303,8 +315,9 @@ mod windows_service {
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let name = win::wide(SERVICE_NAME);
-        let status =
-            unsafe { win::RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), std::ptr::null_mut()) };
+        let status = unsafe {
+            win::RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), std::ptr::null_mut())
+        };
         if status.is_null() {
             return;
         }
@@ -313,7 +326,10 @@ mod windows_service {
         let _ = STOP.set(stop.clone());
         report(win::SERVICE_START_PENDING);
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-        match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
             Ok(runtime) => {
                 report(win::SERVICE_RUNNING);
                 runtime.block_on(serve(stop));
@@ -348,7 +364,9 @@ mod windows_service {
         let shared = Arc::new(Shared::default());
         // Before anything is read or written there, the log included.
         if super::prepare_machine_dir(&machine_dir()) {
-            shared.safe.store(true, std::sync::atomic::Ordering::Relaxed);
+            shared
+                .safe
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             super::sweep_machine_dir();
         }
         log_line("service started");
@@ -358,12 +376,19 @@ mod windows_service {
         let mut served: Option<PathBuf> = None;
         loop {
             let safe = shared.safe.load(std::sync::atomic::Ordering::Relaxed);
-            let config = if safe { Config::load(&machine_dir()) } else { Config::default() };
+            let config = if safe {
+                Config::load(&machine_dir())
+            } else {
+                Config::default()
+            };
             if !safe {
                 shared.set_idle(Some(MACHINE_DIR_UNSAFE));
             }
             let daemon = if config.enabled {
-                if served.as_ref().is_some_and(|dir| !crate::paths::same_folder(dir, &config.data_dir, "windows")) {
+                if served
+                    .as_ref()
+                    .is_some_and(|dir| !crate::paths::same_folder(dir, &config.data_dir, "windows"))
+                {
                     log_line("another owner's folder: restarting the service");
                     std::process::exit(1);
                 }
@@ -589,7 +614,8 @@ mod windows_service {
         }
         let token = Handle(token);
         let sid = win::token_user(token.0)?;
-        let admin = win::Sid::parse("S-1-5-32-544").is_some_and(|admins| win::token_in_group(token.0, &admins));
+        let admin = win::Sid::parse("S-1-5-32-544")
+            .is_some_and(|admins| win::token_in_group(token.0, &admins));
         let mut pid = 0u32;
         if unsafe { win::GetNamedPipeClientProcessId(handle, &mut pid) } == 0 {
             return None;
@@ -619,7 +645,10 @@ mod windows_service {
             return;
         }
         // Impersonating needs a read first: the caller is known only now.
-        let reply = match (serde_json::from_slice::<Request>(trim(&line)), caller_of(&pipe)) {
+        let reply = match (
+            serde_json::from_slice::<Request>(trim(&line)),
+            caller_of(&pipe),
+        ) {
             (Ok(request), Some(caller)) => decide(&request, &caller, &shared),
             (Err(error), _) => Reply::refused("bad-request", error.to_string()),
             (_, None) => Reply::refused("no-caller", "couldn't tell who is asking"),
@@ -660,7 +689,10 @@ mod windows_service {
                     ..Reply::default()
                 };
             }
-            return Reply::refused(MACHINE_DIR_UNSAFE, "RealTimeX Link's ProgramData folder isn't safe to use");
+            return Reply::refused(
+                MACHINE_DIR_UNSAFE,
+                "RealTimeX Link's ProgramData folder isn't safe to use",
+            );
         }
         let config = Config::load(&machine_dir());
         match request {
@@ -681,7 +713,8 @@ mod windows_service {
                     );
                 }
                 let standard = standard_folder(&caller.sid).map(|(_, folder)| folder);
-                if !standard.is_some_and(|folder| crate::paths::same_folder(&folder, data_dir, "windows"))
+                if !standard
+                    .is_some_and(|folder| crate::paths::same_folder(&folder, data_dir, "windows"))
                     || !holds_folder(data_dir, caller.pid)
                 {
                     return Reply::refused(
@@ -700,7 +733,11 @@ mod windows_service {
                 }
                 log_line(&format!("turned on by {}", caller.sid));
                 shared.changed.notify_one();
-                Reply { enabled: true, can_change: true, ..Reply::default() }
+                Reply {
+                    enabled: true,
+                    can_change: true,
+                    ..Reply::default()
+                }
             }
             Request::Disable { data_dir } => {
                 // The owner (their token reaches the daemon), an administrator, or the service
@@ -720,7 +757,11 @@ mod windows_service {
                 log_line(&format!("turned off by {}", caller.sid));
                 // Cleared first; the daemon stops right after this answer goes out (C4).
                 shared.changed.notify_one();
-                Reply { enabled: false, can_change: caller.admin, ..Reply::default() }
+                Reply {
+                    enabled: false,
+                    can_change: caller.admin,
+                    ..Reply::default()
+                }
             }
             // macOS only (launchd.rs).
             Request::Bridge { .. } => Reply::refused("bad-request", "not on Windows"),
@@ -733,11 +774,13 @@ mod windows_service {
 #[cfg(all(test, windows))]
 mod tests {
 
-
     use super::win;
 
     fn icacls(path: &std::path::Path) -> String {
-        let out = crate::util::command(r"C:\Windows\System32\icacls.exe").arg(path).output().unwrap();
+        let out = crate::util::command(r"C:\Windows\System32\icacls.exe")
+            .arg(path)
+            .output()
+            .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
@@ -776,13 +819,22 @@ mod tests {
         win::secure_tree(&dir, &["updates", "transfers"]).unwrap();
 
         assert!(!junction.exists(), "the junction is gone");
-        assert!(elsewhere.join("keep.txt").exists(), "what it pointed at is untouched");
-        assert!(!dir.join("updates").exists(), "an untrusted tree's scratch folders are emptied");
+        assert!(
+            elsewhere.join("keep.txt").exists(),
+            "what it pointed at is untouched"
+        );
+        assert!(
+            !dir.join("updates").exists(),
+            "an untrusted tree's scratch folders are emptied"
+        );
         // The folder wasn't trusted, so its choice is gone too.
         assert!(!dir.join("unattended.json").exists());
         for path in [&dir, &dir.join("service.log")] {
             let acl = icacls(path);
-            assert!(!acl.contains("Everyone") && !acl.contains("S-1-1-0"), "{acl}");
+            assert!(
+                !acl.contains("Everyone") && !acl.contains("S-1-1-0"),
+                "{acl}"
+            );
             assert!(acl.contains("SYSTEM"), "{acl}");
         }
         // A link in place of the folder itself is refused, not followed.
@@ -824,8 +876,14 @@ mod tests {
         assert!(granted.success());
         assert!(!win::is_trusted(&planted));
         assert_eq!(win::secure_tree(&planted, &[]).unwrap(), win::Trust::Reset);
-        assert!(!planted.join("unattended.json").exists(), "an untrusted choice is dropped");
-        assert!(!crate::unattended::Config::load(&planted).enabled, "so it starts off");
+        assert!(
+            !planted.join("unattended.json").exists(),
+            "an untrusted choice is dropped"
+        );
+        assert!(
+            !crate::unattended::Config::load(&planted).enabled,
+            "so it starts off"
+        );
         // A folder that is already Link's keeps its choice across starts.
         let trusted = root.join("trusted");
         assert_eq!(win::secure_tree(&trusted, &[]).unwrap(), win::Trust::Kept);
@@ -850,8 +908,11 @@ mod tests {
             assert!(win::is_trusted(&dir) && win::is_trusted(&config));
             // Owned by administrators still; only the extra conditional grant differs.
             let target = if on_config { &config } else { &dir };
-            win::set_security(target, Some(&format!("{}{conditional}", win::MACHINE_DIR_SDDL)))
-                .unwrap();
+            win::set_security(
+                target,
+                Some(&format!("{}{conditional}", win::MACHINE_DIR_SDDL)),
+            )
+            .unwrap();
             assert!(!win::is_trusted(target), "on_config {on_config}");
             assert_eq!(win::secure_tree(&dir, &[]).unwrap(), win::Trust::Reset);
             assert!(!config.exists(), "the enabled choice is dropped");
@@ -879,9 +940,16 @@ mod tests {
         assert!(!super::prepare_machine_dir(&junction));
         assert!(super::trusted_dir().is_none());
         super::log_line("after a refusal");
-        let entries: Vec<_> = std::fs::read_dir(&target).unwrap().flatten().map(|e| e.file_name()).collect();
+        let entries: Vec<_> = std::fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("sentinel.txt")]);
-        assert_eq!(std::fs::read(target.join("sentinel.txt")).unwrap(), b"before");
+        assert_eq!(
+            std::fs::read(target.join("sentinel.txt")).unwrap(),
+            b"before"
+        );
         std::fs::remove_dir(&junction).unwrap();
         // A real folder whose service.log is a link to a file elsewhere: the link goes, and the
         // log is written to a file of its own.
@@ -897,7 +965,11 @@ mod tests {
         assert!(linked.success());
         assert!(super::prepare_machine_dir(&dir));
         super::log_line("after a repair");
-        assert_eq!(std::fs::read(&outside).unwrap(), b"before", "the link's target is untouched");
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"before",
+            "the link's target is untouched"
+        );
         let log = std::fs::read_to_string(dir.join("service.log")).unwrap();
         assert!(log.contains("after a repair"));
         *super::TRUSTED_DIR.write().unwrap() = None;
@@ -911,7 +983,10 @@ mod tests {
     fn agent_desktops_state_folder_grants_only_system_and_administrators() {
         let root = scratch("ax-state");
         let dir = root.join("RealTimeX Link");
-        assert_eq!(win::secure_tree(&dir, &super::SCRATCH).unwrap(), win::Trust::Kept);
+        assert_eq!(
+            win::secure_tree(&dir, &super::SCRATCH).unwrap(),
+            win::Trust::Kept
+        );
         let state = dir.join(super::AX_STATE);
         // An older folder, inheriting its parent's ACL plus a user's grant.
         std::fs::create_dir_all(state.join("SYSTEM")).unwrap();
@@ -927,10 +1002,20 @@ mod tests {
         }
         // icacls prints the path first, which may hold "Users" itself: only its grants count.
         let grants = |path: &std::path::Path| icacls(path).replace(&path.display().to_string(), "");
-        for path in [state.clone(), state.join("SYSTEM"), state.join("SYSTEM").join("refs.json")] {
+        for path in [
+            state.clone(),
+            state.join("SYSTEM"),
+            state.join("SYSTEM").join("refs.json"),
+        ] {
             let acl = grants(&path);
-            assert!(!acl.contains("BUILTIN\\Users") && !acl.contains("S-1-5-32-545"), "{acl}");
-            assert!(acl.contains("SYSTEM") && acl.contains("Administrators"), "{acl}");
+            assert!(
+                !acl.contains("BUILTIN\\Users") && !acl.contains("S-1-5-32-545"),
+                "{acl}"
+            );
+            assert!(
+                acl.contains("SYSTEM") && acl.contains("Administrators"),
+                "{acl}"
+            );
         }
         for path in [&state, &state.join("SYSTEM")] {
             assert!(win::is_trusted(path), "{}", path.display());
@@ -939,10 +1024,16 @@ mod tests {
         let fresh = state.join("fresh");
         win::protect_dir(&fresh).unwrap();
         let acl = grants(&fresh);
-        assert!(!acl.contains("BUILTIN\\Users") && acl.contains("SYSTEM"), "{acl}");
+        assert!(
+            !acl.contains("BUILTIN\\Users") && acl.contains("SYSTEM"),
+            "{acl}"
+        );
         // The service's start-up check leaves it as it is.
         let before = icacls(&state.join("SYSTEM"));
-        assert_eq!(win::secure_tree(&dir, &super::SCRATCH).unwrap(), win::Trust::Kept);
+        assert_eq!(
+            win::secure_tree(&dir, &super::SCRATCH).unwrap(),
+            win::Trust::Kept
+        );
         assert_eq!(icacls(&state.join("SYSTEM")), before);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -954,7 +1045,10 @@ mod tests {
     fn a_trusted_tree_keeps_live_transfers_and_downloads() {
         let root = scratch("live");
         let dir = root.join("RealTimeX Link");
-        assert_eq!(win::secure_tree(&dir, &super::SCRATCH).unwrap(), win::Trust::Kept);
+        assert_eq!(
+            win::secure_tree(&dir, &super::SCRATCH).unwrap(),
+            win::Trust::Kept
+        );
         let reader = "S-1-5-32-545";
         let transfers = dir.join("transfers");
         win::create_protected_dir(&transfers, None).unwrap();
@@ -966,11 +1060,20 @@ mod tests {
         win::create_protected_dir(&download, None).unwrap();
         std::fs::write(download.join("setup.exe"), b"setup").unwrap();
         // Held open, as a transfer being written is.
-        let open = std::fs::OpenOptions::new().append(true).open(live.join("pasted.txt")).unwrap();
+        let open = std::fs::OpenOptions::new()
+            .append(true)
+            .open(live.join("pasted.txt"))
+            .unwrap();
         let before = icacls(&live);
-        assert!(before.contains("Users") || before.contains(reader), "{before}");
+        assert!(
+            before.contains("Users") || before.contains(reader),
+            "{before}"
+        );
 
-        assert_eq!(win::secure_tree(&dir, &super::SCRATCH).unwrap(), win::Trust::Kept);
+        assert_eq!(
+            win::secure_tree(&dir, &super::SCRATCH).unwrap(),
+            win::Trust::Kept
+        );
         assert_eq!(std::fs::read(live.join("pasted.txt")).unwrap(), b"live");
         assert_eq!(icacls(&live), before, "the reader keeps access");
         assert!(download.join("setup.exe").exists());
@@ -992,7 +1095,10 @@ mod tests {
             .status()
             .unwrap();
         assert!(granted.success());
-        assert_eq!(win::secure_tree(&dir, &super::SCRATCH).unwrap(), win::Trust::Kept);
+        assert_eq!(
+            win::secure_tree(&dir, &super::SCRATCH).unwrap(),
+            win::Trust::Kept
+        );
         assert!(!updates.exists());
         let _ = std::fs::remove_dir_all(&root);
     }

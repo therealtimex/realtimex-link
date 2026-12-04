@@ -8,9 +8,9 @@ pub mod image;
 pub mod text;
 pub mod window;
 
+pub use display::{find_display, sort_displays, DisplayInfo, DisplayNotFound, DisplayUnavailable};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-pub use display::{find_display, sort_displays, DisplayInfo, DisplayNotFound, DisplayUnavailable};
 pub use window::WindowInfo;
 
 /// One window screenshot, ready to keep or drop.
@@ -84,8 +84,8 @@ pub mod x11;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    capture_display, capture_display_frame, capture_display_frame_on, capture_display_on,
-    displays, init_window_server,
+    capture_display, capture_display_frame, capture_display_frame_on, capture_display_on, displays,
+    init_window_server,
 };
 
 /// A native capture request this process gave up on that has not answered for so long that it
@@ -102,8 +102,7 @@ pub fn stalled_request() -> Option<(&'static str, std::time::Duration)> {
 
 #[cfg(target_os = "linux")]
 pub use x11::{
-    capture_display, capture_display_frame, capture_display_frame_on, capture_display_on,
-    displays,
+    capture_display, capture_display_frame, capture_display_frame_on, capture_display_on, displays,
 };
 
 /// Physical-pixel coordinates on Windows; nothing to prepare on Linux.
@@ -115,8 +114,7 @@ pub fn init_window_server() {
 
 #[cfg(windows)]
 pub use win::{
-    capture_display, capture_display_frame, capture_display_frame_on, capture_display_on,
-    displays,
+    capture_display, capture_display_frame, capture_display_frame_on, capture_display_on, displays,
 };
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]

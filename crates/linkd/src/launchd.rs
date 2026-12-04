@@ -34,7 +34,11 @@ pub fn run(role: &str, args: &[String]) -> ! {
         "launchd-service" => supervisor::run(args),
         "launchd-session" => bridge::run(args),
         "unattended-apply" | "unattended-remove" => {
-            let done = if role == "unattended-apply" { apply::apply(args) } else { apply::remove() };
+            let done = if role == "unattended-apply" {
+                apply::apply(args)
+            } else {
+                apply::remove()
+            };
             match done {
                 Ok(()) => {
                     println!("{}", serde_json::json!({ "ok": true }));
@@ -42,7 +46,8 @@ pub fn run(role: &str, args: &[String]) -> ! {
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
-                    let code = (message == crate::unattended::LOGIN_ITEMS_DISABLED).then_some(message.clone());
+                    let code = (message == crate::unattended::LOGIN_ITEMS_DISABLED)
+                        .then_some(message.clone());
                     println!("{}", serde_json::json!({ "error": message, "code": code }));
                     std::process::exit(1);
                 }

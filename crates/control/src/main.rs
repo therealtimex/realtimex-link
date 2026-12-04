@@ -13,11 +13,11 @@ mod codes;
 mod control;
 mod displays;
 // The login-window job's datagrams (realtimex-link#11), shared with rtx-link and rtx-linkd.
+#[cfg(all(windows, target_env = "msvc"))]
+mod crt_shim;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod jobinput;
-#[cfg(all(windows, target_env = "msvc"))]
-mod crt_shim;
 // Linux posts keysyms as they are (XTest, Mutter); macOS and Windows map them to key codes.
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod keys;
@@ -123,7 +123,9 @@ fn use_pipes(name: &str) -> std::io::Result<()> {
 
 #[cfg(not(windows))]
 fn use_pipes(_name: &str) -> std::io::Result<()> {
-    Err(std::io::Error::other("only Link's Windows service uses pipes"))
+    Err(std::io::Error::other(
+        "only Link's Windows service uses pipes",
+    ))
 }
 
 fn check_report() -> serde_json::Value {

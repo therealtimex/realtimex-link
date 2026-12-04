@@ -389,7 +389,9 @@ impl Drop for Slot<'_> {
 /// (macOS scaled a 1280-wide screenshot and a 320-wide poll differently, and every wait after a
 /// screenshot answered `changed`: QA of realtimex-ai-app#3055); else small.
 pub fn poll_width(since: Option<&Frame>) -> u64 {
-    since.map_or(POLL_WIDTH, |frame| frame.taken.clamp(POLL_WIDTH, MAX_POLL_WIDTH))
+    since.map_or(POLL_WIDTH, |frame| {
+        frame.taken.clamp(POLL_WIDTH, MAX_POLL_WIDTH)
+    })
 }
 
 /// Where a wait's pictures come from: rtx-control's screenshots, or a test's.
@@ -822,15 +824,31 @@ mod tests {
 
     #[test]
     fn polls_after_a_screenshot_are_as_wide_as_it() {
-        let shot = Frame { cells: screen(9), space: (1280, 1024), taken: 1280 };
+        let shot = Frame {
+            cells: screen(9),
+            space: (1280, 1024),
+            taken: 1280,
+        };
         assert_eq!(poll_width(Some(&shot)), 1280);
         assert_eq!(poll_width(None), POLL_WIDTH);
         // A wait's own frame: as wide as its polls were, whatever the client's space.
-        let polled = Frame { cells: screen(9), space: (1280, 1024), taken: POLL_WIDTH };
+        let polled = Frame {
+            cells: screen(9),
+            space: (1280, 1024),
+            taken: POLL_WIDTH,
+        };
         assert_eq!(poll_width(Some(&polled)), POLL_WIDTH);
-        let tiny = Frame { cells: screen(9), space: (100, 80), taken: 100 };
+        let tiny = Frame {
+            cells: screen(9),
+            space: (100, 80),
+            taken: 100,
+        };
         assert_eq!(poll_width(Some(&tiny)), POLL_WIDTH);
-        let huge = Frame { cells: screen(9), space: (8000, 4000), taken: 8000 };
+        let huge = Frame {
+            cells: screen(9),
+            space: (8000, 4000),
+            taken: 8000,
+        };
         assert_eq!(poll_width(Some(&huge)), MAX_POLL_WIDTH);
         // The same picture at the same size: no change.
         assert_eq!(changed(&shot.cells, &screen(9), Cells::ALL), None);
@@ -839,11 +857,33 @@ mod tests {
     #[test]
     fn a_token_is_found_on_whichever_display_it_is() {
         let frames = Frames::default();
-        let a = frames.keep("c1", "1", Frame { cells: screen(1), space: (1280, 1024), taken: 1280 });
-        let b = frames.keep("c1", "2", Frame { cells: screen(2), space: (1920, 1080), taken: 1920 });
-        assert_eq!(frames.find("c1", &b).map(|(d, f)| (d, f.space)), Some(("2".into(), (1920, 1080))));
+        let a = frames.keep(
+            "c1",
+            "1",
+            Frame {
+                cells: screen(1),
+                space: (1280, 1024),
+                taken: 1280,
+            },
+        );
+        let b = frames.keep(
+            "c1",
+            "2",
+            Frame {
+                cells: screen(2),
+                space: (1920, 1080),
+                taken: 1920,
+            },
+        );
+        assert_eq!(
+            frames.find("c1", &b).map(|(d, f)| (d, f.space)),
+            Some(("2".into(), (1920, 1080)))
+        );
         assert_eq!(frames.find("c1", &a).map(|(d, _)| d), Some("1".into()));
-        assert!(frames.find("c2", &a).is_none(), "another client's token is unknown");
+        assert!(
+            frames.find("c2", &a).is_none(),
+            "another client's token is unknown"
+        );
         assert!(frames.find("c1", "nope").is_none());
     }
 }

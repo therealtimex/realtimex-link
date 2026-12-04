@@ -211,8 +211,8 @@ fn known_stream(display: u32, max_width: u32) -> Option<Arc<Latest>> {
     let running = streams.running.iter_mut().find(|r| {
         r.display == display
             && r.widths
-            .iter()
-            .any(|&(w, at)| w == max_width && at.elapsed() < REFIT)
+                .iter()
+                .any(|&(w, at)| w == max_width && at.elapsed() < REFIT)
             && r.latest.stopped().is_none()
     })?;
     running.last_asked = Instant::now();
@@ -257,7 +257,11 @@ fn stream_for(display: Option<u32>, max_width: u32) -> Result<Arc<Latest>> {
     Ok(running.latest.clone())
 }
 
-fn start(filter: &SCContentFilter, display: u32, (width, height): (usize, usize)) -> Result<Running> {
+fn start(
+    filter: &SCContentFilter,
+    display: u32,
+    (width, height): (usize, usize),
+) -> Result<Running> {
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
         config.setWidth(width);

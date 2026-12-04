@@ -54,7 +54,9 @@ fn log(line: &str) {
 /// The choice, read only from root-owned files (M8).
 fn config() -> Config {
     let dir = Path::new(MACOS_MACHINE_DIR);
-    if crate::unattended::root_only(dir) && crate::unattended::root_only(&dir.join("unattended.json")) {
+    if crate::unattended::root_only(dir)
+        && crate::unattended::root_only(&dir.join("unattended.json"))
+    {
         Config::load(dir)
     } else {
         Config::default()
@@ -120,7 +122,10 @@ pub fn run(args: &[String]) -> ! {
     unsafe {
         libc::signal(libc::SIGTERM, on_term as libc::sighandler_t);
     }
-    log(&format!("started for uid {}", config.owner_uid.unwrap_or_default()));
+    log(&format!(
+        "started for uid {}",
+        config.owner_uid.unwrap_or_default()
+    ));
     // Bridges left running from a copy an older supervisor refreshed (it didn't restart them):
     // they can't pass the signature check, so launchd restarts them (realtimex-link#13).
     restart_bridges(false);
@@ -146,7 +151,11 @@ impl Supervisor {
     }
 
     fn idle(&self) -> Option<String> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).idle.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .idle
+            .clone()
     }
 
     /// Run the owner's daemon as the owner, again and again (M3), keeping the root copy current
@@ -172,7 +181,10 @@ impl Supervisor {
             if policy::refresh_wanted(root.as_deref(), installed.as_deref()) {
                 match apply::install_root_copy(&self.team) {
                     Ok(()) => {
-                        log(&format!("root copy refreshed to {}", installed.as_deref().unwrap_or("?")));
+                        log(&format!(
+                            "root copy refreshed to {}",
+                            installed.as_deref().unwrap_or("?")
+                        ));
                         // The bridges still run from the old copy, which is gone: this signature
                         // check refuses them, so the new daemon can't tell them to restart (M5).
                         // launchd restarts them now, from the new copy (realtimex-link#13).
@@ -210,7 +222,11 @@ impl Supervisor {
                 }
                 Outcome::Unavailable => Duration::from_secs(60),
                 Outcome::Exited => {
-                    failures = if started.elapsed() > Duration::from_secs(60) { 0 } else { failures + 1 };
+                    failures = if started.elapsed() > Duration::from_secs(60) {
+                        0
+                    } else {
+                        failures + 1
+                    };
                     policy::backoff(failures)
                 }
             };
@@ -225,7 +241,8 @@ impl Supervisor {
         let groups = os::groups_of(owner);
         let (uid, gid, theirs_fd) = (owner.uid, owner.gid, theirs.as_raw_fd());
         let folder = policy::standard_folder(&owner.home);
-        let mut command = std::process::Command::new(format!("{APPLICATIONS_APP}/Contents/MacOS/rtx-linkd"));
+        let mut command =
+            std::process::Command::new(format!("{APPLICATIONS_APP}/Contents/MacOS/rtx-linkd"));
         command
             .arg("--data-dir")
             .arg(&folder)
@@ -267,8 +284,14 @@ impl Supervisor {
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
                 use std::io::BufRead;
-                for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
-                    log(&format!("daemon: {}", line.chars().take(400).collect::<String>()));
+                for line in std::io::BufReader::new(stderr)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    log(&format!(
+                        "daemon: {}",
+                        line.chars().take(400).collect::<String>()
+                    ));
                 }
             });
         }
@@ -276,15 +299,24 @@ impl Supervisor {
         let first = child.stdout.take().map(|mut stdout| {
             let mut line = Vec::new();
             let mut byte = [0u8; 1];
-            while line.len() < 4096 && stdout.read(&mut byte).is_ok_and(|n| n == 1) && byte[0] != b'\n' {
+            while line.len() < 4096
+                && stdout.read(&mut byte).is_ok_and(|n| n == 1)
+                && byte[0] != b'\n'
+            {
                 line.push(byte[0]);
             }
             // The rest of its output goes nowhere.
             std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
             serde_json::from_slice::<serde_json::Value>(&line).unwrap_or_default()
         });
-        let code = first.as_ref().and_then(|line| line.get("code")).and_then(|code| code.as_str());
-        if first.as_ref().is_some_and(|line| line.get("ready").is_some()) {
+        let code = first
+            .as_ref()
+            .and_then(|line| line.get("code"))
+            .and_then(|code| code.as_str());
+        if first
+            .as_ref()
+            .is_some_and(|line| line.get("ready").is_some())
+        {
             self.set_idle(None);
             self.state.lock().unwrap_or_else(|p| p.into_inner()).bridges = Some(ours);
             log("owner's daemon started");
@@ -343,7 +375,9 @@ impl Supervisor {
     fn answer(&self, stream: UnixStream) {
         // An accepted socket keeps the listener's non-blocking mode on macOS.
         let _ = stream.set_nonblocking(false);
-        let Ok(peer) = os::peer(stream.as_raw_fd()) else { return };
+        let Ok(peer) = os::peer(stream.as_raw_fd()) else {
+            return;
+        };
         let checked = match sign::requirement(&self.team, &sign::PEER_IDENTIFIERS) {
             Some(requirement) => sign::peer_check(&peer.token, &requirement),
             None => Err(sign::NOT_CHECKED),
@@ -351,7 +385,11 @@ impl Supervisor {
         if let Err(status) = checked {
             // Closed without an answer; logged once per pid (realtimex-link#13): a bridge left
             // running from a removed root copy fails here, as its code on disk is gone.
-            let first = self.refused.lock().unwrap_or_else(|p| p.into_inner()).first(peer.pid());
+            let first = self
+                .refused
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .first(peer.pid());
             if first {
                 log(&format!(
                     "refused a peer: uid {}, pid {}, OSStatus {status} ({})",
@@ -363,7 +401,9 @@ impl Supervisor {
             return;
         }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let Some(line) = read_line(&stream) else { return };
+        let Some(line) = read_line(&stream) else {
+            return;
+        };
         let Ok(request) = serde_json::from_slice::<Request>(&line) else {
             reply(&stream, &Reply::refused("bad-request", "not a request"));
             return;
@@ -386,7 +426,10 @@ impl Supervisor {
                 if !policy::may_disable(peer.uid, self.config.owner_uid, os::is_admin(peer.uid)) {
                     reply(
                         &stream,
-                        &Reply::refused(OS_ADMIN_REQUIRED, "The owner or an administrator can turn this off"),
+                        &Reply::refused(
+                            OS_ADMIN_REQUIRED,
+                            "The owner or an administrator can turn this off",
+                        ),
                     );
                     return;
                 }
@@ -395,7 +438,11 @@ impl Supervisor {
                     return;
                 }
                 log(&format!("turned off by uid {}", peer.uid));
-                let off = Reply { enabled: false, can_change: true, ..Reply::default() };
+                let off = Reply {
+                    enabled: false,
+                    can_change: true,
+                    ..Reply::default()
+                };
                 // The owner's daemon asking for itself (POST /v1/unattended) needs the answer before
                 // it stops, or its caller gets none; anyone else hears once it has stopped (C4).
                 if peer.pid() as i32 == DAEMON.load(Ordering::Relaxed) {
@@ -413,9 +460,15 @@ impl Supervisor {
             }
             Request::Enable { .. } => reply(
                 &stream,
-                &Reply::refused("bad-request", "Turning on goes through the administrator's prompt"),
+                &Reply::refused(
+                    "bad-request",
+                    "Turning on goes through the administrator's prompt",
+                ),
             ),
-            Request::Bridge { version, on_console } => {
+            Request::Bridge {
+                version,
+                on_console,
+            } => {
                 // The hello's timeout isn't the daemon's to keep.
                 let _ = stream.set_read_timeout(None);
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -431,7 +484,11 @@ impl Supervisor {
                     "auditSession": peer.audit_session(),
                     "loginWindow": peer.uid == 0,
                 });
-                if let Err(error) = os::send_fd(bridges.as_raw_fd(), stream.as_raw_fd(), hello.to_string().as_bytes()) {
+                if let Err(error) = os::send_fd(
+                    bridges.as_raw_fd(),
+                    stream.as_raw_fd(),
+                    hello.to_string().as_bytes(),
+                ) {
                     log(&format!("a bridge couldn't be handed on: {error}"));
                 }
             }

@@ -186,7 +186,9 @@ mod tests {
         assert!(is_link_app(r"C:\Program Files\RealTimeX Link\rtx-link.exe"));
         assert!(is_link_app(r"C:\PROGRAM FILES\REALTIMEX LINK\RTX-LINK.EXE"));
         assert!(!is_link_app(r"C:\Windows\System32\conhost.exe"));
-        assert!(!is_link_app(r"C:\Program Files\RealTimeX Link\rtx-linkd.exe"));
+        assert!(!is_link_app(
+            r"C:\Program Files\RealTimeX Link\rtx-linkd.exe"
+        ));
         assert!(is_link_app("/usr/bin/rtx-link"));
     }
 
@@ -210,11 +212,7 @@ mod tests {
     fn a_lock_file_left_behind_is_not_an_owner() {
         let dir = tempfile::tempdir().unwrap();
         // A daemon killed without cleanup leaves its pid behind (this process's: alive, too).
-        fs::write(
-            dir.path().join(LOCK_FILE),
-            std::process::id().to_string(),
-        )
-        .unwrap();
+        fs::write(dir.path().join(LOCK_FILE), std::process::id().to_string()).unwrap();
         let held = InstanceLock::acquire(dir.path()).unwrap();
         drop(held);
         fs::write(dir.path().join(LOCK_FILE), "not a pid").unwrap();

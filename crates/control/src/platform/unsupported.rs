@@ -22,11 +22,17 @@ pub fn request_control_permission(name: &str) -> Result<()> {
 }
 
 pub fn list_windows() -> Result<Vec<crate::platform::Listed>> {
-    Err(crate::platform::refused("unsupported", "No window list on this platform"))
+    Err(crate::platform::refused(
+        "unsupported",
+        "No window list on this platform",
+    ))
 }
 
 pub fn focus_window(_window: &crate::platform::Listed) -> Result<()> {
-    Err(crate::platform::refused("unsupported", "No window focus on this platform"))
+    Err(crate::platform::refused(
+        "unsupported",
+        "No window focus on this platform",
+    ))
 }
 
 pub fn screen_locked() -> bool {
@@ -56,7 +62,11 @@ impl Input {
     ) -> Result<crate::platform::Shot> {
         unreachable!()
     }
-    pub fn frame(&mut self, _max_width: u32, _display: Option<&str>) -> Result<crate::platform::Frame> {
+    pub fn frame(
+        &mut self,
+        _max_width: u32,
+        _display: Option<&str>,
+    ) -> Result<crate::platform::Frame> {
         unreachable!()
     }
     pub fn move_to(&mut self, _display: &crate::displays::Display, _x: f64, _y: f64) -> Result<()> {

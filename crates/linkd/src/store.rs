@@ -565,7 +565,10 @@ mod tests {
         {
             let store = Store::open(dir.path()).unwrap();
             store.db().execute_batch("DROP TABLE audit").unwrap();
-            store.db().execute("DELETE FROM meta WHERE key = 'schema_level'", []).unwrap();
+            store
+                .db()
+                .execute("DELETE FROM meta WHERE key = 'schema_level'", [])
+                .unwrap();
         }
         // A schema-2 file gains the table; it still says schema 2 is enough to read it.
         let store = Store::open(dir.path()).unwrap();

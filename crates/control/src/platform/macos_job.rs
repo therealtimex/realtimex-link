@@ -20,7 +20,10 @@ pub fn set_channel(fd: i32) {
     // SAFETY: fcntl and setsockopt on that fd. A 2 s send timeout bounds a slow job (I1).
     unsafe {
         libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        let timeout = libc::timeval { tv_sec: 2, tv_usec: 0 };
+        let timeout = libc::timeval {
+            tv_sec: 2,
+            tv_usec: 0,
+        };
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
@@ -33,7 +36,11 @@ pub fn set_channel(fd: i32) {
 }
 
 fn unavailable(message: &str) -> anyhow::Error {
-    super::super::InputError { code: "input-unavailable", message: message.to_string() }.into()
+    super::super::InputError {
+        code: "input-unavailable",
+        message: message.to_string(),
+    }
+    .into()
 }
 
 /// Send the events, in order.
@@ -44,7 +51,8 @@ pub fn send(events: &[Event]) -> anyhow::Result<()> {
     for event in events {
         let bytes = event.encode();
         // SAFETY: one datagram on the SOCK_DGRAM socketpair this process owns.
-        let sent = unsafe { libc::send(channel.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) };
+        let sent =
+            unsafe { libc::send(channel.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) };
         if sent != bytes.len() as isize {
             return Err(unavailable("The login window's input didn't answer"));
         }
@@ -75,17 +83,41 @@ pub fn special_char_code(code: u16) -> u16 {
 /// else from the special table. A character that needs Shift and isn't part of a shortcut gets
 /// Shift around it as a modifier change (`held` is the mask without it), as the
 /// TextEdit check showed CGEvent-style flags alone lose it.
-pub fn key_events(code: u16, character: Option<char>, needs_shift: bool, held: u32, down: bool) -> Vec<Event> {
+pub fn key_events(
+    code: u16,
+    character: Option<char>,
+    needs_shift: bool,
+    held: u32,
+    down: bool,
+) -> Vec<Event> {
     let char_code = character
         .filter(|c| (*c as u32) < 0x1_0000 && !c.is_control())
         .map_or_else(|| special_char_code(code), |c| c as u16);
     let shifted = needs_shift && held & SHIFT == 0;
     let flags = if shifted { held | SHIFT } else { held };
-    let key = Event::Key { code, char_code, orig_char_code: char_code, down, flags };
+    let key = Event::Key {
+        code,
+        char_code,
+        orig_char_code: char_code,
+        down,
+        flags,
+    };
     match (shifted, down) {
         (false, _) => vec![key],
-        (true, true) => vec![Event::Flags { code: SHIFT_KEY, mask: flags }, key],
-        (true, false) => vec![key, Event::Flags { code: SHIFT_KEY, mask: held }],
+        (true, true) => vec![
+            Event::Flags {
+                code: SHIFT_KEY,
+                mask: flags,
+            },
+            key,
+        ],
+        (true, false) => vec![
+            key,
+            Event::Flags {
+                code: SHIFT_KEY,
+                mask: held,
+            },
+        ],
     }
 }
 
@@ -99,11 +131,19 @@ mod tests {
             assert_ne!(special_char_code(code), 0, "{code:#x}");
         }
         match key_events(0x24, None, false, 0, true)[..] {
-            [Event::Key { char_code: 0x0d, orig_char_code: 0x0d, .. }] => {}
+            [Event::Key {
+                char_code: 0x0d,
+                orig_char_code: 0x0d,
+                ..
+            }] => {}
             ref other => panic!("{other:?}"),
         }
         match key_events(0x00, Some('a'), false, 0, true)[..] {
-            [Event::Key { code: 0x00, char_code: 97, .. }] => {}
+            [Event::Key {
+                code: 0x00,
+                char_code: 97,
+                ..
+            }] => {}
             ref other => panic!("{other:?}"),
         }
     }
@@ -118,10 +158,44 @@ mod tests {
             let down = key_events(code, Some(c), shift, 0, true);
             let up = key_events(code, Some(c), shift, 0, false);
             if shift {
-                assert_eq!(down[0], Event::Flags { code: SHIFT_KEY, mask: SHIFT }, "{c}");
-                assert!(matches!(down[1], Event::Key { down: true, flags: SHIFT, .. }), "{c}");
-                assert!(matches!(up[0], Event::Key { down: false, flags: SHIFT, .. }), "{c}");
-                assert_eq!(up[1], Event::Flags { code: SHIFT_KEY, mask: 0 }, "{c}");
+                assert_eq!(
+                    down[0],
+                    Event::Flags {
+                        code: SHIFT_KEY,
+                        mask: SHIFT
+                    },
+                    "{c}"
+                );
+                assert!(
+                    matches!(
+                        down[1],
+                        Event::Key {
+                            down: true,
+                            flags: SHIFT,
+                            ..
+                        }
+                    ),
+                    "{c}"
+                );
+                assert!(
+                    matches!(
+                        up[0],
+                        Event::Key {
+                            down: false,
+                            flags: SHIFT,
+                            ..
+                        }
+                    ),
+                    "{c}"
+                );
+                assert_eq!(
+                    up[1],
+                    Event::Flags {
+                        code: SHIFT_KEY,
+                        mask: 0
+                    },
+                    "{c}"
+                );
             } else {
                 assert!(matches!(down[..], [Event::Key { flags: 0, .. }]), "{c}");
             }

@@ -262,7 +262,9 @@ async fn hello(State(state): State<Shared>, Body64(body): Body64) -> Answer {
 }
 
 async fn version(State(state): State<Shared>) -> Json<Value> {
-    Json(json!({ "protocol": PROTOCOL, "version": state.version, "features": features(state.rc.is_some()) }))
+    Json(
+        json!({ "protocol": PROTOCOL, "version": state.version, "features": features(state.rc.is_some()) }),
+    )
 }
 
 /// FEATURES, and Start with this computer (realtimex-link#10) only where Link has a service
@@ -382,11 +384,20 @@ async fn open_window(State(state): State<Shared>, Body64(body): Body64) -> Answe
     };
     let background = body.get("background").and_then(Value::as_bool) == Some(true);
     let mut roles = state.window.lock().unwrap_or_else(|p| p.into_inner());
-    let (owner, show) = claim(&mut roles, role, pid, background, crate::lock::link_app_alive);
+    let (owner, show) = claim(
+        &mut roles,
+        role,
+        pid,
+        background,
+        crate::lock::link_app_alive,
+    );
     if show {
         state.show_window.fetch_add(1, Ordering::Relaxed);
     }
-    let tray = roles.get("tray").copied().is_some_and(crate::lock::link_app_alive);
+    let tray = roles
+        .get("tray")
+        .copied()
+        .is_some_and(crate::lock::link_app_alive);
     Ok(Json(json!({ "owner": owner, "tray": tray })))
 }
 
@@ -428,7 +439,9 @@ async fn set_running(State(state): State<Shared>, Body64(body): Body64) -> Answe
 /// How many virtual displays a headless GNOME Wayland session records (realtimex-link#12):
 /// { count }.
 async fn virtual_displays(State(state): State<Shared>) -> Answer {
-    Ok(Json(json!({ "count": state.host.settings().virtual_displays })))
+    Ok(Json(
+        json!({ "count": state.host.settings().virtual_displays }),
+    ))
 }
 
 /// { count: 1..4 }: taken by the next remote session; no UI in this release.
@@ -816,7 +829,9 @@ async fn unattended(State(_state): State<Shared>) -> Answer {
         return Ok(Json(body(false, None)));
     }
     let data_dir = crate::paths::data_dir().unwrap_or_default();
-    let reply = ask_service(Request::Status { data_dir }).await?.or_else(crate::unattended::no_service);
+    let reply = ask_service(Request::Status { data_dir })
+        .await?
+        .or_else(crate::unattended::no_service);
     Ok(Json(body(true, reply.as_ref())))
 }
 
@@ -866,7 +881,13 @@ async fn set_unattended(State(state): State<Shared>, Body64(body): Body64) -> An
     let reply = ask_service(request)
         .await?
         // macOS: no supervisor means it is off already.
-        .or_else(|| if on { None } else { crate::unattended::no_service() })
+        .or_else(|| {
+            if on {
+                None
+            } else {
+                crate::unattended::no_service()
+            }
+        })
         .ok_or_else(|| {
             ApiError::coded(
                 503,
@@ -893,9 +914,12 @@ async fn set_unattended(State(state): State<Shared>, Body64(body): Body64) -> An
 /// language) and runs this bundle's `rtx-linkd unattended-apply` as root. `pending` is true
 /// while the prompt is open.
 #[cfg(target_os = "macos")]
-async fn enable_on_macos(state: &Shared, data_dir: std::path::PathBuf) -> Result<crate::unattended::Reply, ApiError> {
-    use std::sync::atomic::Ordering;
+async fn enable_on_macos(
+    state: &Shared,
+    data_dir: std::path::PathBuf,
+) -> Result<crate::unattended::Reply, ApiError> {
     use crate::unattended::{Reply, ADMIN_PROMPT_UNAVAILABLE, PENDING, STANDARD_ONLY};
+    use std::sync::atomic::Ordering;
     let exe = std::env::current_exe().map_err(ApiError::internal)?;
     if !exe.starts_with("/Applications/RealTimeX Link.app") {
         return Err(ApiError::coded(
@@ -905,10 +929,18 @@ async fn enable_on_macos(state: &Shared, data_dir: std::path::PathBuf) -> Result
         ));
     }
     let Some(link) = crate::autostart::app_binary() else {
-        return Err(ApiError::coded(503, ADMIN_PROMPT_UNAVAILABLE, "RealTimeX Link's app isn't next to rtx-linkd"));
+        return Err(ApiError::coded(
+            503,
+            ADMIN_PROMPT_UNAVAILABLE,
+            "RealTimeX Link's app isn't next to rtx-linkd",
+        ));
     };
     if PENDING.swap(true, Ordering::SeqCst) {
-        return Err(ApiError::coded(409, "pending", "The administrator prompt is already open"));
+        return Err(ApiError::coded(
+            409,
+            "pending",
+            "The administrator prompt is already open",
+        ));
     }
     // SAFETY: a plain getter.
     let uid = unsafe { libc::getuid() };
@@ -924,17 +956,30 @@ async fn enable_on_macos(state: &Shared, data_dir: std::path::PathBuf) -> Result
         .output()
         .await;
     PENDING.store(false, Ordering::SeqCst);
-    let output = output.map_err(|error| ApiError::coded(503, ADMIN_PROMPT_UNAVAILABLE, error.to_string()))?;
+    let output = output
+        .map_err(|error| ApiError::coded(503, ADMIN_PROMPT_UNAVAILABLE, error.to_string()))?;
     let line = String::from_utf8_lossy(&output.stdout)
         .lines()
         .find(|line| !line.trim().is_empty())
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
         .unwrap_or_default();
     if line.get("ok") == Some(&Value::Bool(true)) {
-        return Ok(Reply { enabled: true, can_change: true, ..Reply::default() });
+        return Ok(Reply {
+            enabled: true,
+            can_change: true,
+            ..Reply::default()
+        });
     }
-    let message = line.get("error").and_then(Value::as_str).unwrap_or("The root step failed").to_string();
-    let code = line.get("code").and_then(Value::as_str).unwrap_or("io").to_string();
+    let message = line
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("The root step failed")
+        .to_string();
+    let code = line
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("io")
+        .to_string();
     Err(Reply::refused(&code, message).into_result().unwrap_err())
 }
 
@@ -1145,7 +1190,12 @@ async fn clear_audit(State(state): State<Shared>) -> Answer {
 
 /// One `/v1/ax/*` call for the agent `X-RTX-Caller` names (400 without it). The same handlers,
 /// bodies, results and codes as `/remote-control/ax/*`; its Activity rows are `via:"local"`.
-async fn ax_local(state: Shared, headers: axum::http::HeaderMap, body: Value, op: crate::ax::Op) -> Answer {
+async fn ax_local(
+    state: Shared,
+    headers: axum::http::HeaderMap,
+    body: Value,
+    op: crate::ax::Op,
+) -> Answer {
     let header = headers.get("x-rtx-caller").and_then(|v| v.to_str().ok());
     let caller = crate::ax::Caller::local(header)?;
     let host = &state.host;
@@ -1162,23 +1212,43 @@ async fn ax_windows(State(state): State<Shared>, headers: axum::http::HeaderMap)
     ax_local(state, headers, json!({}), crate::ax::Op::Windows).await
 }
 
-async fn ax_snapshot(State(state): State<Shared>, headers: axum::http::HeaderMap, Body64(body): Body64) -> Answer {
+async fn ax_snapshot(
+    State(state): State<Shared>,
+    headers: axum::http::HeaderMap,
+    Body64(body): Body64,
+) -> Answer {
     ax_local(state, headers, body, crate::ax::Op::Snapshot).await
 }
 
-async fn ax_find(State(state): State<Shared>, headers: axum::http::HeaderMap, Body64(body): Body64) -> Answer {
+async fn ax_find(
+    State(state): State<Shared>,
+    headers: axum::http::HeaderMap,
+    Body64(body): Body64,
+) -> Answer {
     ax_local(state, headers, body, crate::ax::Op::Find).await
 }
 
-async fn ax_get(State(state): State<Shared>, headers: axum::http::HeaderMap, Body64(body): Body64) -> Answer {
+async fn ax_get(
+    State(state): State<Shared>,
+    headers: axum::http::HeaderMap,
+    Body64(body): Body64,
+) -> Answer {
     ax_local(state, headers, body, crate::ax::Op::Get).await
 }
 
-async fn ax_act(State(state): State<Shared>, headers: axum::http::HeaderMap, Body64(body): Body64) -> Answer {
+async fn ax_act(
+    State(state): State<Shared>,
+    headers: axum::http::HeaderMap,
+    Body64(body): Body64,
+) -> Answer {
     ax_local(state, headers, body, crate::ax::Op::Act).await
 }
 
-async fn ax_batch(State(state): State<Shared>, headers: axum::http::HeaderMap, Body64(body): Body64) -> Answer {
+async fn ax_batch(
+    State(state): State<Shared>,
+    headers: axum::http::HeaderMap,
+    Body64(body): Body64,
+) -> Answer {
     ax_local(state, headers, body, crate::ax::Op::Batch).await
 }
 
@@ -1242,7 +1312,10 @@ mod tests {
         // 14976 was the window; now it's a conhost: alive, but not rtx-link.
         let still_link = |pid: u32| pid != 14976;
         roles.insert("window".to_string(), 14976);
-        assert_eq!(claim(&mut roles, "window", 15120, true, still_link), (true, false));
+        assert_eq!(
+            claim(&mut roles, "window", 15120, true, still_link),
+            (true, false)
+        );
         assert_eq!(roles["window"], 15120);
     }
 

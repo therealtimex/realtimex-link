@@ -99,10 +99,18 @@ pub fn act(
 
 /// What a change of Start with this computer says (contract §6): its answer, or for no answer,
 /// what Link said afterwards (`now`: enabled, pending). Empty: nothing to say, the row shows it.
-fn unattended_notice(on: bool, answered: &anyhow::Result<()>, now: Option<(bool, bool)>) -> (String, Tone) {
+fn unattended_notice(
+    on: bool,
+    answered: &anyhow::Result<()>,
+    now: Option<(bool, bool)>,
+) -> (String, Tone) {
     let error = match answered {
         Ok(()) => {
-            let key = if on { "settings.startWithComputerOn" } else { "settings.startWithComputerOff" };
+            let key = if on {
+                "settings.startWithComputerOn"
+            } else {
+                "settings.startWithComputerOff"
+            };
             return (t(key), Tone::Success);
         }
         Err(error) => error,
@@ -118,14 +126,21 @@ fn unattended_notice(on: bool, answered: &anyhow::Result<()>, now: Option<(bool,
         // Not an administrator, or no service: the row reads Link again and says so, without
         // claiming nothing changed.
         Some("os-admin-required" | "service-missing") => (String::new(), Tone::Danger),
-        _ if refused.is_some_and(|refused| refused.code.is_none() && matches!(refused.status, 403 | 503)) => {
+        _ if refused.is_some_and(|refused| {
+            refused.code.is_none() && matches!(refused.status, 403 | 503)
+        }) =>
+        {
             (String::new(), Tone::Danger)
         }
         Some(_) => (t("settings.startWithComputerFailed"), Tone::Danger),
         // No answer: Link's state decides.
         None => match now {
             Some((enabled, _)) if enabled == on => {
-                let key = if on { "settings.startWithComputerOn" } else { "settings.startWithComputerOff" };
+                let key = if on {
+                    "settings.startWithComputerOn"
+                } else {
+                    "settings.startWithComputerOff"
+                };
                 (t(key), Tone::Success)
             }
             // Still waiting for the password: the row's status says so.
@@ -147,7 +162,11 @@ pub fn set_unattended(shared: &Shared, refresh: &Sender<()>, ctx: &egui::Context
         let result = match &api {
             // macOS asks for an administrator's password first: the answer may take minutes
             // (Review of !13: the usual 8 s gave up on it).
-            Some(api) => api.post_waiting("/v1/unattended", json!({ "enabled": on }), crate::api::ADMIN_PROMPT_TIMEOUT),
+            Some(api) => api.post_waiting(
+                "/v1/unattended",
+                json!({ "enabled": on }),
+                crate::api::ADMIN_PROMPT_TIMEOUT,
+            ),
             None => Err(anyhow::anyhow!(t("errors.serviceNotRunning"))),
         };
         let answered = match result {
@@ -1947,7 +1966,9 @@ impl LinkApp {
     fn start_with_computer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let (state, pending, running, allow) = {
             let shared = lock(&self.shared);
-            let Some(state) = shared.unattended.clone() else { return };
+            let Some(state) = shared.unattended.clone() else {
+                return;
+            };
             let running = shared
                 .status
                 .as_ref()
@@ -1981,9 +2002,14 @@ impl LinkApp {
             // What it would do, then why it can't (prototype v3): no switch, no badge.
             ui.label(semibold(label.as_str()));
             caption(ui, t(help));
-            alert(ui, Tone::Warning, &t("settings.serviceMissingTitle"), |ui| {
-                ui.label(t("settings.serviceMissing"));
-            });
+            alert(
+                ui,
+                Tone::Warning,
+                &t("settings.serviceMissingTitle"),
+                |ui| {
+                    ui.label(t("settings.serviceMissing"));
+                },
+            );
             return;
         }
         let mut on = field("enabled");
@@ -2181,23 +2207,41 @@ mod tests {
         let after_check = json!({ "available": true, "latest": "9.9.9", "error": null,
             "installError": "The update couldn't be installed: No space left on device" });
         assert!(update_install_error(&after_check).is_some());
-        assert_eq!(update_install_error(&json!({ "available": false, "installError": null })), None);
-        assert_eq!(update_install_error(&json!({ "available": false, "installError": "" })), None);
+        assert_eq!(
+            update_install_error(&json!({ "available": false, "installError": null })),
+            None
+        );
+        assert_eq!(
+            update_install_error(&json!({ "available": false, "installError": "" })),
+            None
+        );
         assert!(!t("update.failed").is_empty());
     }
 
     #[test]
     fn keep_running_off_says_no_login_only_when_link_really_wont_start_at_login() {
         // Reopen on (the default): Link still starts at login.
-        assert_eq!(keep_running_off_copy("link.offDescription", true, "true"), "link.offDescriptionNoLogin");
-        assert_eq!(keep_running_off_copy("message", true, "true"), "messageNoLogin");
+        assert_eq!(
+            keep_running_off_copy("link.offDescription", true, "true"),
+            "link.offDescriptionNoLogin"
+        );
+        assert_eq!(
+            keep_running_off_copy("message", true, "true"),
+            "messageNoLogin"
+        );
         // Reopen off: today's login copy is true again.
-        assert_eq!(keep_running_off_copy("link.offDescription", true, "false"), "link.offDescription");
+        assert_eq!(
+            keep_running_off_copy("link.offDescription", true, "false"),
+            "link.offDescription"
+        );
         assert_eq!(keep_running_off_copy("message", true, "false"), "message");
         // An older daemon without the setting follows Keep running alone.
         assert_eq!(keep_running_off_copy("message", true, ""), "message");
         // Another instance never starts at login.
-        assert_eq!(keep_running_off_copy("message", false, "false"), "messageNoLogin");
+        assert_eq!(
+            keep_running_off_copy("message", false, "false"),
+            "messageNoLogin"
+        );
     }
 
     #[test]
@@ -2221,14 +2265,22 @@ mod tests {
     }
 
     fn refused(status: u16, code: Option<&str>) -> anyhow::Result<()> {
-        Err(crate::api::Refused { status, code: code.map(str::to_string), message: String::new() }.into())
+        Err(crate::api::Refused {
+            status,
+            code: code.map(str::to_string),
+            message: String::new(),
+        }
+        .into())
     }
 
     /// Review of !13: every outcome of turning it on says the contract's thing, and no answer
     /// never claims nothing changed without Link's word.
     #[test]
     fn each_outcome_of_turning_it_on_says_what_happened() {
-        assert_eq!(unattended_notice(true, &Ok(()), None), (t("settings.startWithComputerOn"), Tone::Success));
+        assert_eq!(
+            unattended_notice(true, &Ok(()), None),
+            (t("settings.startWithComputerOn"), Tone::Success)
+        );
         assert_eq!(
             unattended_notice(true, &refused(409, Some("admin-cancelled")), None),
             (t("settings.startWithComputerAdminCancelled"), Tone::Info)
@@ -2237,15 +2289,24 @@ mod tests {
             unattended_notice(true, &refused(409, Some("login-items-disabled")), None),
             (t("settings.startWithComputerLoginItems"), Tone::Warning)
         );
-        assert_eq!(unattended_notice(true, &refused(409, Some("pending")), None).0, "");
-        assert_eq!(unattended_notice(true, &refused(403, Some("os-admin-required")), None).0, "");
+        assert_eq!(
+            unattended_notice(true, &refused(409, Some("pending")), None).0,
+            ""
+        );
+        assert_eq!(
+            unattended_notice(true, &refused(403, Some("os-admin-required")), None).0,
+            ""
+        );
         assert_eq!(
             unattended_notice(true, &refused(500, Some("io")), None),
             (t("settings.startWithComputerFailed"), Tone::Danger)
         );
         // No answer: Link's state decides.
         let lost: anyhow::Result<()> = Err(anyhow::anyhow!("timed out"));
-        assert_eq!(unattended_notice(true, &lost, Some((true, false))).1, Tone::Success);
+        assert_eq!(
+            unattended_notice(true, &lost, Some((true, false))).1,
+            Tone::Success
+        );
         assert_eq!(unattended_notice(true, &lost, Some((false, true))).0, "");
         assert_eq!(
             unattended_notice(true, &lost, Some((false, false))),

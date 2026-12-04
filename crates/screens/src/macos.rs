@@ -732,7 +732,10 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
             unsafe {
                 let mode = CGDisplayCopyDisplayMode(id);
                 if !mode.is_null() {
-                    let (w, h) = (CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
+                    let (w, h) = (
+                        CGDisplayModeGetPixelWidth(mode),
+                        CGDisplayModeGetPixelHeight(mode),
+                    );
                     if w > 0 && h > 0 {
                         (width, height) = (w as f64, h as f64);
                     }
@@ -819,16 +822,32 @@ mod tests {
                 }
             }
         }
-        let expected = thumbnail_bgra(&Bgra { width, height, stride, data: &pixels });
+        let expected = thumbnail_bgra(&Bgra {
+            width,
+            height,
+            stride,
+            data: &pixels,
+        });
         let space = CGColorSpace::new_device_rgb().unwrap();
         let ctx = unsafe {
-            CGBitmapContextCreate(pixels.as_mut_ptr().cast(), width, height, 8, stride, Some(&space), BGRA)
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                stride,
+                Some(&space),
+                BGRA,
+            )
         }
         .unwrap();
         let image = CGBitmapContextCreateImage(Some(&ctx)).unwrap();
         drop(ctx);
         let thumb = thumbnail(&image).unwrap();
-        assert_eq!(thumb.len(), crate::image::THUMB_WIDTH * crate::image::THUMB_HEIGHT);
+        assert_eq!(
+            thumb.len(),
+            crate::image::THUMB_WIDTH * crate::image::THUMB_HEIGHT
+        );
         assert_eq!(thumb, expected);
     }
 

@@ -380,7 +380,8 @@ mod tests {
                             .lines()
                             .find_map(|line| {
                                 let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
                             })
                             .unwrap_or(0usize);
                         if request.len() >= end + 4 + length {
@@ -404,7 +405,13 @@ mod tests {
     }
 
     fn api(base: String, timeout: Duration) -> Api {
-        Api { base, token: "t".into(), agent: agent(timeout), version: String::new(), features: Vec::new() }
+        Api {
+            base,
+            token: "t".into(),
+            agent: agent(timeout),
+            version: String::new(),
+            features: Vec::new(),
+        }
     }
 
     /// Review of !13: an answer later than the usual deadline (the person at the macOS password
@@ -415,20 +422,37 @@ mod tests {
         let slow = Duration::from_millis(900);
         // The usual call gives up first: that is what the window used to do.
         let base = slow_server(slow, 200, r#"{"enabled":true}"#);
-        assert!(api(base, short).post("/v1/unattended", serde_json::json!({ "enabled": true })).is_err());
+        assert!(api(base, short)
+            .post("/v1/unattended", serde_json::json!({ "enabled": true }))
+            .is_err());
         // The waiting call gets the success…
         let base = slow_server(slow, 200, r#"{"enabled":true}"#);
         let answer = api(base, short)
-            .post_waiting("/v1/unattended", serde_json::json!({ "enabled": true }), Duration::from_secs(5))
+            .post_waiting(
+                "/v1/unattended",
+                serde_json::json!({ "enabled": true }),
+                Duration::from_secs(5),
+            )
             .unwrap();
         assert_eq!(answer["enabled"], true);
         // …and the cancel, with its code.
-        let base = slow_server(slow, 409, r#"{"code":"admin-cancelled","error":"cancelled"}"#);
+        let base = slow_server(
+            slow,
+            409,
+            r#"{"code":"admin-cancelled","error":"cancelled"}"#,
+        );
         let error = api(base, short)
-            .post_waiting("/v1/unattended", serde_json::json!({ "enabled": true }), Duration::from_secs(5))
+            .post_waiting(
+                "/v1/unattended",
+                serde_json::json!({ "enabled": true }),
+                Duration::from_secs(5),
+            )
             .unwrap_err();
         let refused = error.downcast_ref::<Refused>().unwrap();
-        assert_eq!((refused.status, refused.code.as_deref()), (409, Some("admin-cancelled")));
+        assert_eq!(
+            (refused.status, refused.code.as_deref()),
+            (409, Some("admin-cancelled"))
+        );
     }
 
     #[test]

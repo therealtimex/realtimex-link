@@ -106,7 +106,10 @@ pub fn parse_lease(bytes: &[u8]) -> Option<Lease> {
         .as_u64()
         .filter(|pid| *pid > 1)
         .and_then(|pid| u32::try_from(pid).ok())?;
-    let version = value.get("version").and_then(Value::as_str).map(|v| printable(v, 64));
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .map(|v| printable(v, 64));
     let exit = match value.get("exit") {
         None | Some(Value::Null) => None,
         Some(exit) => Some(
@@ -124,7 +127,12 @@ pub fn parse_lease(bytes: &[u8]) -> Option<Lease> {
         .and_then(Value::as_str)
         .map(|nonce| printable(nonce, 64))
         .filter(|nonce| !nonce.is_empty());
-    Some(Lease { pid, version, exit, restart })
+    Some(Lease {
+        pid,
+        version,
+        exit,
+        restart,
+    })
 }
 
 /// Text from the lease as it may appear in a log line: letters, digits and `.-_+` only.
@@ -151,7 +159,9 @@ fn modified_ms(meta: &std::fs::Metadata) -> Option<i64> {
 /// The lease, unless the file is missing; one above 4 KB is read as no lease.
 fn read_lease(dir: &Path) -> Option<LeaseFile> {
     let path = dir.join(LEASE_FILE);
-    let meta = std::fs::metadata(&path).ok().filter(|meta| meta.is_file())?;
+    let meta = std::fs::metadata(&path)
+        .ok()
+        .filter(|meta| meta.is_file())?;
     let mtime_ms = modified_ms(&meta)?;
     let size = meta.len();
     let lease = (size <= MAX_LEASE_BYTES)
@@ -165,7 +175,11 @@ fn read_lease(dir: &Path) -> Option<LeaseFile> {
             parse_lease(&bytes)
         })
         .flatten();
-    Some(LeaseFile { mtime_ms, size, lease })
+    Some(LeaseFile {
+        mtime_ms,
+        size,
+        lease,
+    })
 }
 
 /// The lease was written at or after the process started (whole seconds: Linux knows a start to
@@ -515,9 +529,14 @@ pub enum Decision {
     Watching,
     Intended,
     /// Wait `delay_secs`, then check again (Event::Due); `nth` of 3.
-    Relaunch { delay_secs: u64, nth: usize },
+    Relaunch {
+        delay_secs: u64,
+        nth: usize,
+    },
     /// The `count`th unannounced exit in 10 minutes: no relaunch until RealTimeX starts normally.
-    Stopped { count: usize },
+    Stopped {
+        count: usize,
+    },
     SettingOff,
     SessionEnding,
     AlreadyRunning(u32),
@@ -658,7 +677,9 @@ struct Ack {
 fn ack_of(file: Option<&Value>) -> Option<Ack> {
     let ack = file?.get("ack")?;
     Some(Ack {
-        pid: u32::try_from(ack.get("pid")?.as_u64()?).ok().filter(|pid| *pid > 1)?,
+        pid: u32::try_from(ack.get("pid")?.as_u64()?)
+            .ok()
+            .filter(|pid| *pid > 1)?,
         nonce: printable(ack.get("nonce")?.as_str()?, 64),
         start_ms: ack.get("startMs")?.as_i64()?,
         due_ms: ack.get("dueMs").and_then(Value::as_i64),
@@ -694,13 +715,19 @@ fn forget_in(dir: &Path) {
 /// The memory and last decision from `app-supervision.json`, so a Link restart (KeepAlive after
 /// a kill) keeps the count. Anything unreadable starts afresh.
 fn memory_of(file: Option<&Value>) -> (Memory, Value) {
-    let Some(file) = file.filter(|file| file.get("schema").and_then(Value::as_u64) == Some(1)) else {
+    let Some(file) = file.filter(|file| file.get("schema").and_then(Value::as_u64) == Some(1))
+    else {
         return (Memory::default(), Value::Null);
     };
     let mut exits: Vec<i64> = file
         .get("exits")
         .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(Value::as_str).filter_map(from_iso).collect())
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter_map(from_iso)
+                .collect()
+        })
         .unwrap_or_default();
     exits.truncate(MAX_EXITS);
     let memory = Memory {
@@ -708,7 +735,11 @@ fn memory_of(file: Option<&Value>) -> (Memory, Value) {
         exits,
         setting: None,
     };
-    let last = file.get("last").filter(|last| last.is_object()).cloned().unwrap_or(Value::Null);
+    let last = file
+        .get("last")
+        .filter(|last| last.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
     (memory, last)
 }
 
@@ -726,7 +757,10 @@ fn load_state(dir: &Path) -> (Memory, Value, Option<Ack>) {
 
 /// Written whole to a temporary file in the same folder, then renamed over the old one.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let temporary = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     let written = (|| {
         let mut file = std::fs::File::create(&temporary)?;
@@ -747,7 +781,11 @@ fn append_log(dir: &Path, message: &str, now: i64) {
         let _ = std::fs::rename(&path, dir.join(format!("{LOG_FILE}.1")));
     }
     let line = format!("supervise: {message} [{}]\n", iso(now));
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -796,13 +834,18 @@ impl System {
 enum Replacement {
     None,
     /// It already announced its exit (e.g. the person opened RealTimeX and then quit it).
-    Intended { pid: u32, reason: String },
+    Intended {
+        pid: u32,
+        reason: String,
+    },
     /// It may be running: adopt it if it passes Q2.
     Candidate,
 }
 
 fn replacement(file: Option<&LeaseFile>, dead_pid: u32, died_ms: i64) -> Replacement {
-    let Some(file) = file else { return Replacement::None };
+    let Some(file) = file else {
+        return Replacement::None;
+    };
     let Some(lease) = file.lease.as_ref().filter(|lease| lease.pid != dead_pid) else {
         return Replacement::None;
     };
@@ -813,7 +856,10 @@ fn replacement(file: Option<&LeaseFile>, dead_pid: u32, died_ms: i64) -> Replace
     match &lease.exit {
         // A replacement whose server went down too is no reason to cancel: the relaunch stands.
         Some(reason) if reason == BACKEND_DOWN => Replacement::None,
-        Some(reason) => Replacement::Intended { pid: lease.pid, reason: reason.clone() },
+        Some(reason) => Replacement::Intended {
+            pid: lease.pid,
+            reason: reason.clone(),
+        },
         None => Replacement::Candidate,
     }
 }
@@ -913,7 +959,10 @@ impl Watcher {
                     });
                     append_log(
                         &self.dir,
-                        &format!("server down pid {}; relaunch still owed after a Link restart", ack.pid),
+                        &format!(
+                            "server down pid {}; relaunch still owed after a Link restart",
+                            ack.pid
+                        ),
                         now_ms(),
                     );
                     return true;
@@ -967,13 +1016,24 @@ impl Watcher {
         };
         // The request ended (its server is back): an answer it didn't act on is withdrawn.
         if self.ack.as_ref().is_some_and(|ack| {
-            ack.pid == pid && ack.due_ms.is_none() && lease.restart.as_deref() != Some(ack.nonce.as_str())
+            ack.pid == pid
+                && ack.due_ms.is_none()
+                && lease.restart.as_deref() != Some(ack.nonce.as_str())
         }) {
             self.ack = None;
-            self.record(pid, "withdrawn", "server back", &format!("server back pid {pid}; answer withdrawn"));
+            self.record(
+                pid,
+                "withdrawn",
+                "server back",
+                &format!("server back pid {pid}; answer withdrawn"),
+            );
         }
         let Some(nonce) = lease.restart else { return };
-        if self.ack.as_ref().is_some_and(|ack| ack.pid == pid && ack.nonce == nonce) {
+        if self
+            .ack
+            .as_ref()
+            .is_some_and(|ack| ack.pid == pid && ack.nonce == nonce)
+        {
             return;
         }
         let setting = self.fresh_setting();
@@ -1002,7 +1062,13 @@ impl Watcher {
             }
             return;
         }
-        self.ack = Some(Ack { pid, nonce, start_ms, due_ms: None, died_ms: None });
+        self.ack = Some(Ack {
+            pid,
+            nonce,
+            start_ms,
+            due_ms: None,
+            died_ms: None,
+        });
         self.record(
             pid,
             "taking-over",
@@ -1052,7 +1118,8 @@ impl Watcher {
     fn apply(&mut self, event: &Event) -> Decision {
         let (decision, memory) = decide(&self.memory, event, now_ms(), self.setting);
         if memory != self.memory {
-            let persisted = memory.stopped != self.memory.stopped || memory.exits != self.memory.exits;
+            let persisted =
+                memory.stopped != self.memory.stopped || memory.exits != self.memory.exits;
             self.memory = memory;
             if persisted {
                 self.save();
@@ -1066,8 +1133,14 @@ impl Watcher {
             return;
         }
         let watching = self.watched.as_ref().map(|watched| watched.pid);
-        let text =
-            state_json(&self.memory, &self.last, self.setting, watching, self.ack.as_ref()).to_string();
+        let text = state_json(
+            &self.memory,
+            &self.last,
+            self.setting,
+            watching,
+            self.ack.as_ref(),
+        )
+        .to_string();
         if let Err(error) = write_atomically(&self.dir.join(STATE_FILE), text.as_bytes()) {
             eprintln!("supervise: couldn't write {STATE_FILE}: {error}");
         }
@@ -1095,7 +1168,10 @@ impl Watcher {
     /// The lease's pid when it passes Q2 (and isn't `except`): alive, the installed RealTimeX's
     /// main executable, and no older than the lease. A mismatch is logged once per pid.
     fn passes(&mut self, file: &LeaseFile, except: Option<u32>) -> Option<(Lease, Proc)> {
-        let lease = file.lease.clone().filter(|lease| Some(lease.pid) != except)?;
+        let lease = file
+            .lease
+            .clone()
+            .filter(|lease| Some(lease.pid) != except)?;
         let proc = (self.sys.process)(lease.pid)?;
         let target = (self.sys.target)()?;
         let expected = expected_executable(self.os, &target);
@@ -1108,7 +1184,12 @@ impl Watcher {
         };
         if self.refused != Some(lease.pid) {
             self.refused = Some(lease.pid);
-            self.record(lease.pid, "not-supervised", &why, &format!("not supervised: {why}"));
+            self.record(
+                lease.pid,
+                "not-supervised",
+                &why,
+                &format!("not supervised: {why}"),
+            );
         }
         None
     }
@@ -1136,11 +1217,16 @@ impl Watcher {
 
     /// The watched pid is gone (or its start time changed).
     fn died(&mut self) {
-        let Some(watched) = self.watched.take() else { return };
+        let Some(watched) = self.watched.take() else {
+            return;
+        };
         let pid = watched.pid;
         // An answer for this pid stays (counted, with its due time) until the relaunch runs; any
         // other answer is settled by this death.
-        let acked = self.ack.as_ref().is_some_and(|ack| ack.pid == pid && ack.due_ms.is_none());
+        let acked = self
+            .ack
+            .as_ref()
+            .is_some_and(|ack| ack.pid == pid && ack.due_ms.is_none());
         if !acked {
             self.ack = None;
         }
@@ -1160,7 +1246,12 @@ impl Watcher {
             Some(reason) => {
                 self.ack = None;
                 self.apply(&Event::Intended);
-                self.record(pid, "intended", &reason, &format!("intended exit pid {pid} ({reason})"));
+                self.record(
+                    pid,
+                    "intended",
+                    &reason,
+                    &format!("intended exit pid {pid} ({reason})"),
+                );
                 return;
             }
             None => format!("unannounced exit pid {pid}"),
@@ -1209,7 +1300,9 @@ impl Watcher {
     /// already announced its exit counts as an intended exit (the count starts again), and one
     /// that passes Q2 is adopted. True when the pending relaunch was cancelled.
     fn replaced(&mut self) -> bool {
-        let Some(pending) = &self.pending else { return false };
+        let Some(pending) = &self.pending else {
+            return false;
+        };
         let (dead, died_ms) = (pending.pid, pending.died_ms);
         let file = self.lease();
         match replacement(file.as_ref(), dead, died_ms) {
@@ -1227,7 +1320,8 @@ impl Watcher {
                 true
             }
             Replacement::Candidate => {
-                let Some((lease, proc)) = file.and_then(|file| self.passes(&file, Some(dead))) else {
+                let Some((lease, proc)) = file.and_then(|file| self.passes(&file, Some(dead)))
+                else {
                     return false;
                 };
                 self.pending = None;
@@ -1251,7 +1345,9 @@ impl Watcher {
         if self.replaced() {
             return;
         }
-        let Some(pending) = self.pending.take() else { return };
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
         // The owed relaunch is decided now, whatever the outcome.
         self.ack = None;
         let setting = self.fresh_setting();
@@ -1331,7 +1427,8 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("rtx-link-supervise-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rtx-link-supervise-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
@@ -1351,15 +1448,26 @@ mod tests {
         let lease = parse_lease(&lease_json(good())).unwrap();
         assert_eq!(
             lease,
-            Lease { pid: 4242, version: Some("1.4.2".into()), exit: None, restart: None }
+            Lease {
+                pid: 4242,
+                version: Some("1.4.2".into()),
+                exit: None,
+                restart: None
+            }
         );
         let mut announced = good();
         announced["exit"] = json!({ "reason": "quit", "at": "2026-11-10T03:01:00.000Z" });
-        assert_eq!(parse_lease(&lease_json(announced)).unwrap().exit.as_deref(), Some("quit"));
+        assert_eq!(
+            parse_lease(&lease_json(announced)).unwrap().exit.as_deref(),
+            Some("quit")
+        );
         // No reason, or one that isn't text: still an announcement.
         let mut odd = good();
         odd["exit"] = json!({ "reason": 7 });
-        assert_eq!(parse_lease(&lease_json(odd)).unwrap().exit.as_deref(), Some("unknown"));
+        assert_eq!(
+            parse_lease(&lease_json(odd)).unwrap().exit.as_deref(),
+            Some("unknown")
+        );
 
         let refused = |change: &dyn Fn(&mut Value)| {
             let mut body = good();
@@ -1368,11 +1476,22 @@ mod tests {
         };
         assert!(refused(&|b| b["schema"] = json!(2)).is_none());
         assert!(refused(&|b| b["schema"] = json!("1")).is_none());
-        assert!(refused(&|b| { b.as_object_mut().unwrap().remove("schema"); }).is_none());
+        assert!(refused(&|b| {
+            b.as_object_mut().unwrap().remove("schema");
+        })
+        .is_none());
         assert!(refused(&|b| b["capabilities"] = json!([])).is_none());
         assert!(refused(&|b| b["capabilities"] = json!(["other"])).is_none());
         assert!(refused(&|b| b["capabilities"] = json!("clean-exit")).is_none());
-        for pid in [json!(0), json!(1), json!(-5), json!(42.5), json!("4242"), json!(null), json!(u64::MAX)] {
+        for pid in [
+            json!(0),
+            json!(1),
+            json!(-5),
+            json!(42.5),
+            json!("4242"),
+            json!(null),
+            json!(u64::MAX),
+        ] {
             assert!(refused(&|b| b["pid"] = pid.clone()).is_none(), "{pid}");
         }
         assert!(parse_lease(b"not json").is_none());
@@ -1408,7 +1527,10 @@ mod tests {
         sneaky["version"] = json!("1.0\nsupervise: relaunched RealTimeX");
         sneaky["exit"] = json!({ "reason": "quit\r\n(x)" });
         let lease = parse_lease(&lease_json(sneaky)).unwrap();
-        assert_eq!(lease.version.as_deref(), Some("1.0superviserelaunchedRealTimeX"));
+        assert_eq!(
+            lease.version.as_deref(),
+            Some("1.0superviserelaunchedRealTimeX")
+        );
         assert_eq!(lease.exit.as_deref(), Some("quitx"));
     }
 
@@ -1426,13 +1548,20 @@ mod tests {
 
     #[test]
     fn the_bundles_executable_comes_from_info_plist() {
-        let plist = "<dict>\n\t<key>CFBundleExecutable</key>\n\t<string>RealTimeX.AI</string>\n</dict>";
+        let plist =
+            "<dict>\n\t<key>CFBundleExecutable</key>\n\t<string>RealTimeX.AI</string>\n</dict>";
         assert_eq!(bundle_executable(Some(plist)), "RealTimeX.AI");
-        let renamed = plist.replace("<string>RealTimeX.AI</string>", "<string>RealTimeX Beta</string>");
+        let renamed = plist.replace(
+            "<string>RealTimeX.AI</string>",
+            "<string>RealTimeX Beta</string>",
+        );
         assert_eq!(bundle_executable(Some(&renamed)), "RealTimeX Beta");
         // Unreadable, binary, or a name that isn't one file's: RealTimeX.AI.
         assert_eq!(bundle_executable(None), "RealTimeX.AI");
-        assert_eq!(bundle_executable(Some("bplist00\u{1}\u{2}")), "RealTimeX.AI");
+        assert_eq!(
+            bundle_executable(Some("bplist00\u{1}\u{2}")),
+            "RealTimeX.AI"
+        );
         for bad in ["../../bin/sh", "", "..", "a/b"] {
             let text = plist.replace("RealTimeX.AI", bad);
             assert_eq!(bundle_executable(Some(&text)), "RealTimeX.AI", "{bad}");
@@ -1451,14 +1580,17 @@ mod tests {
     fn only_the_installed_executable_matches() {
         // Paths that don't exist, so they are compared as written (an installed RealTimeX on a
         // case-insensitive disk would resolve both spellings to one file).
-        let installed = Path::new("/rtx-none/Applications/RealTimeX.AI.app/Contents/MacOS/RealTimeX.AI");
+        let installed =
+            Path::new("/rtx-none/Applications/RealTimeX.AI.app/Contents/MacOS/RealTimeX.AI");
         assert!(same_executable(installed, installed, true));
         // macOS and Windows ignore case; Linux doesn't.
-        let shouted = Path::new("/rtx-none/applications/REALTIMEX.AI.app/Contents/MacOS/realtimex.ai");
+        let shouted =
+            Path::new("/rtx-none/applications/REALTIMEX.AI.app/Contents/MacOS/realtimex.ai");
         assert!(same_executable(shouted, installed, true));
         assert!(!same_executable(shouted, installed, false));
         let windows = Path::new(r"C:\Users\a\AppData\Local\Programs\RealTimeX.AI\RealTimeX.AI.exe");
-        let windows_upper = Path::new(r"C:\USERS\A\APPDATA\LOCAL\PROGRAMS\REALTIMEX.AI\REALTIMEX.AI.EXE");
+        let windows_upper =
+            Path::new(r"C:\USERS\A\APPDATA\LOCAL\PROGRAMS\REALTIMEX.AI\REALTIMEX.AI.EXE");
         assert!(same_executable(windows, windows_upper, true));
         // App Translocation, a dev Electron, a copy elsewhere: not the installed one.
         for other in [
@@ -1487,7 +1619,10 @@ mod tests {
         let mac = launch_command(Os::MacOs, bundle);
         assert_eq!(mac.program, PathBuf::from("/usr/bin/open"));
         // -n, or LaunchServices may only activate a browser instance of the same bundle.
-        assert_eq!(mac.args, vec![OsString::from("-n"), "-a".into(), bundle.as_os_str().into()]);
+        assert_eq!(
+            mac.args,
+            vec![OsString::from("-n"), "-a".into(), bundle.as_os_str().into()]
+        );
         assert_eq!(mac.cwd, None);
 
         let exe = Path::new(r"C:\Program Files\RealTimeX.AI\RealTimeX.AI.exe");
@@ -1502,7 +1637,12 @@ mod tests {
         assert!(linux.args.is_empty());
 
         for spec in [&mac, &windows, &linux] {
-            for name in ["ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "ELECTRON_ENABLE_LOGGING", "NODE_PATH"] {
+            for name in [
+                "ELECTRON_RUN_AS_NODE",
+                "NODE_OPTIONS",
+                "ELECTRON_ENABLE_LOGGING",
+                "NODE_PATH",
+            ] {
                 assert!(spec.env_removed.contains(&name), "{name}");
             }
         }
@@ -1517,15 +1657,33 @@ mod tests {
         let t0 = 1_762_743_600_000;
         let m = Memory::default();
         let (d1, m) = unannounced(&m, t0);
-        assert_eq!(d1, Decision::Relaunch { delay_secs: 3, nth: 1 });
+        assert_eq!(
+            d1,
+            Decision::Relaunch {
+                delay_secs: 3,
+                nth: 1
+            }
+        );
         // A session Link started doesn't reset the count while watching.
         let (adopted, m) = decide(&m, &Event::Adopted, t0 + 5_000, true);
         assert_eq!(adopted, Decision::Watching);
         assert_eq!(m.exits.len(), 1);
         let (d2, m) = unannounced(&m, t0 + MIN);
-        assert_eq!(d2, Decision::Relaunch { delay_secs: 10, nth: 2 });
+        assert_eq!(
+            d2,
+            Decision::Relaunch {
+                delay_secs: 10,
+                nth: 2
+            }
+        );
         let (d3, m) = unannounced(&m, t0 + 2 * MIN);
-        assert_eq!(d3, Decision::Relaunch { delay_secs: 30, nth: 3 });
+        assert_eq!(
+            d3,
+            Decision::Relaunch {
+                delay_secs: 30,
+                nth: 3
+            }
+        );
         let (d4, m) = unannounced(&m, t0 + 3 * MIN);
         assert_eq!(d4, Decision::Stopped { count: 4 });
         assert!(m.stopped);
@@ -1543,26 +1701,55 @@ mod tests {
         let (_, m) = unannounced(&m, t0 + 8 * MIN);
         // The first one is 10 minutes old now: out of the window, so this is the 3rd, not the 4th.
         let (d, m) = unannounced(&m, t0 + 10 * MIN);
-        assert_eq!(d, Decision::Relaunch { delay_secs: 30, nth: 3 });
+        assert_eq!(
+            d,
+            Decision::Relaunch {
+                delay_secs: 30,
+                nth: 3
+            }
+        );
         assert!(!m.stopped);
         // Just inside the window: the 4th.
         let (d, m) = unannounced(&m, t0 + 13 * MIN);
         assert_eq!(d, Decision::Stopped { count: 4 });
         assert!(m.stopped);
         // Times from the future (a clock set back) don't count.
-        let future = Memory { exits: vec![t0 + 60 * MIN; 3], ..Memory::default() };
-        assert_eq!(unannounced(&future, t0).0, Decision::Relaunch { delay_secs: 3, nth: 1 });
+        let future = Memory {
+            exits: vec![t0 + 60 * MIN; 3],
+            ..Memory::default()
+        };
+        assert_eq!(
+            unannounced(&future, t0).0,
+            Decision::Relaunch {
+                delay_secs: 3,
+                nth: 1
+            }
+        );
     }
 
     #[test]
     fn every_reset_starts_the_count_again() {
         let t0 = 1_762_743_600_000;
-        let three = Memory { exits: vec![t0, t0 + 1, t0 + 2], setting: Some(true), ..Memory::default() };
-        let stopped = Memory { stopped: true, exits: vec![t0; 4], setting: Some(true) };
+        let three = Memory {
+            exits: vec![t0, t0 + 1, t0 + 2],
+            setting: Some(true),
+            ..Memory::default()
+        };
+        let stopped = Memory {
+            stopped: true,
+            exits: vec![t0; 4],
+            setting: Some(true),
+        };
         let fresh_start = |m: &Memory| {
             assert!(!m.stopped);
             assert!(m.exits.is_empty());
-            assert_eq!(unannounced(m, t0 + 3).0, Decision::Relaunch { delay_secs: 3, nth: 1 });
+            assert_eq!(
+                unannounced(m, t0 + 3).0,
+                Decision::Relaunch {
+                    delay_secs: 3,
+                    nth: 1
+                }
+            );
         };
         // An intended exit.
         for m in [&three, &stopped] {
@@ -1581,7 +1768,10 @@ mod tests {
         // On, and on again: nothing changes.
         assert_eq!(decide(&stopped, &Event::Setting, t0 + 3, true).1, stopped);
         // The first read (Link just started) isn't a turn.
-        let first = Memory { setting: None, ..stopped.clone() };
+        let first = Memory {
+            setting: None,
+            ..stopped.clone()
+        };
         assert!(decide(&first, &Event::Setting, t0 + 3, true).1.stopped);
         // While stopped, a new session (started normally).
         let (d, next) = decide(&stopped, &Event::Adopted, t0 + 3, true);
@@ -1598,12 +1788,25 @@ mod tests {
         assert_eq!(d, Decision::SettingOff);
         assert!(next.exits.is_empty());
         let due = |session_ending, other_live, installed, setting| {
-            decide(&m, &Event::Due { session_ending, other_live, installed }, t0, setting).0
+            decide(
+                &m,
+                &Event::Due {
+                    session_ending,
+                    other_live,
+                    installed,
+                },
+                t0,
+                setting,
+            )
+            .0
         };
         assert_eq!(due(false, None, true, true), Decision::Launch);
         assert_eq!(due(true, Some(7), false, false), Decision::SessionEnding);
         assert_eq!(due(false, Some(7), false, false), Decision::SettingOff);
-        assert_eq!(due(false, Some(7), false, true), Decision::AlreadyRunning(7));
+        assert_eq!(
+            due(false, Some(7), false, true),
+            Decision::AlreadyRunning(7)
+        );
         assert_eq!(due(false, None, false, true), Decision::NotInstalled);
     }
 
@@ -1611,28 +1814,52 @@ mod tests {
     fn the_state_survives_a_restart_and_the_log_rotates() {
         let dir = tempdir();
         let t0 = 1_762_743_600_000;
-        let memory = Memory { stopped: true, exits: vec![t0, t0 + MIN], setting: Some(true) };
+        let memory = Memory {
+            stopped: true,
+            exits: vec![t0, t0 + MIN],
+            setting: Some(true),
+        };
         let last = json!({ "at": iso(t0), "pid": 4242, "decision": "stopped", "reason": "4 unannounced exits in 10 min" });
         let text = state_json(&memory, &last, true, None, None).to_string();
         write_atomically(&dir.path().join(STATE_FILE), text.as_bytes()).unwrap();
-        let written: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(STATE_FILE)).unwrap()).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(STATE_FILE)).unwrap())
+                .unwrap();
         assert_eq!(written["schema"], 1);
         assert_eq!(written["state"], "stopped");
         assert_eq!(written["exits"][0], "2025-11-10T03:00:00.000Z");
         let (loaded, loaded_last, _) = load_state(dir.path());
-        assert_eq!(loaded, Memory { setting: None, ..memory });
+        assert_eq!(
+            loaded,
+            Memory {
+                setting: None,
+                ..memory
+            }
+        );
         assert_eq!(loaded_last, last);
         // No temporary file is left.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         // Unreadable: afresh.
-        assert_eq!(memory_of(Some(&json!({ "schema": 2, "state": "stopped" }))).0, Memory::default());
+        assert_eq!(
+            memory_of(Some(&json!({ "schema": 2, "state": "stopped" }))).0,
+            Memory::default()
+        );
 
-        append_log(dir.path(), "watching RealTimeX pid 4242 (version 1.4.2)", t0);
+        append_log(
+            dir.path(),
+            "watching RealTimeX pid 4242 (version 1.4.2)",
+            t0,
+        );
         let log = std::fs::read_to_string(dir.path().join(LOG_FILE)).unwrap();
         assert!(log.starts_with("supervise: watching RealTimeX pid 4242 (version 1.4.2) ["));
         std::fs::write(dir.path().join(LOG_FILE), vec![b'x'; LOG_LIMIT as usize]).unwrap();
         append_log(dir.path(), "relaunched RealTimeX", t0);
-        assert_eq!(std::fs::metadata(dir.path().join(format!("{LOG_FILE}.1"))).unwrap().len(), LOG_LIMIT);
+        assert_eq!(
+            std::fs::metadata(dir.path().join(format!("{LOG_FILE}.1")))
+                .unwrap()
+                .len(),
+            LOG_LIMIT
+        );
         let log = std::fs::read_to_string(dir.path().join(LOG_FILE)).unwrap();
         assert!(log.starts_with("supervise: relaunched RealTimeX ["));
     }
@@ -1661,10 +1888,18 @@ mod tests {
             let procs: Arc<Mutex<std::collections::HashMap<u32, Proc>>> = Arc::default();
             let launches = Arc::new(Mutex::new(0usize));
             let shared: Shared = Arc::new(Mutex::new(crate::app::Snapshot::default()));
-            lock(&shared).status = Some(json!({ "reopenRealtimex": true, "instance": { "default": true } }));
+            lock(&shared).status =
+                Some(json!({ "reopenRealtimex": true, "instance": { "default": true } }));
             let sys = Self::system(&procs, &launches, target.clone());
             let watcher = Watcher::new(dir.path().to_path_buf(), shared, sys);
-            Self { dir, procs, launches, exe, target, watcher }
+            Self {
+                dir,
+                procs,
+                launches,
+                exe,
+                target,
+                watcher,
+            }
         }
 
         fn system(
@@ -1700,17 +1935,24 @@ mod tests {
         fn request(&self, pid: u32, nonce: &str) {
             let mut body = good();
             body["pid"] = json!(pid);
-            body["restart"] = json!({ "reason": BACKEND_DOWN, "nonce": nonce, "at": iso(now_ms()) });
+            body["restart"] =
+                json!({ "reason": BACKEND_DOWN, "nonce": nonce, "at": iso(now_ms()) });
             std::fs::write(self.dir.path().join(LEASE_FILE), lease_json(body)).unwrap();
         }
 
         fn state(&self) -> Value {
-            serde_json::from_str(&std::fs::read_to_string(self.dir.path().join(STATE_FILE)).unwrap()).unwrap()
+            serde_json::from_str(
+                &std::fs::read_to_string(self.dir.path().join(STATE_FILE)).unwrap(),
+            )
+            .unwrap()
         }
 
         /// RealTimeX `pid` runs (started a few seconds ago) and has written its lease.
         fn start(&mut self, pid: u32) {
-            let proc = Proc { start_ms: now_ms() - 5_000, exe: self.exe.clone() };
+            let proc = Proc {
+                start_ms: now_ms() - 5_000,
+                exe: self.exe.clone(),
+            };
             self.procs.lock().unwrap().insert(pid, proc);
             self.lease(pid, None);
         }
@@ -1793,7 +2035,10 @@ mod tests {
         }
         assert_eq!(pc.launches(), 0);
         assert!(pc.log().contains("intended exit pid 200 (quit)"));
-        assert!(pc.watcher.memory.exits.is_empty(), "an intended exit starts the count again");
+        assert!(
+            pc.watcher.memory.exits.is_empty(),
+            "an intended exit starts the count again"
+        );
         assert!(!pc.watcher.memory.stopped);
     }
 
@@ -1811,7 +2056,9 @@ mod tests {
         pc.watcher.tick();
         assert_eq!(pc.launches(), 0);
         assert!(pc.watcher.pending.is_none());
-        assert!(pc.log().contains("intended exit pid 200 (quit); relaunch cancelled"));
+        assert!(pc
+            .log()
+            .contains("intended exit pid 200 (quit); relaunch cancelled"));
         assert!(pc.watcher.memory.exits.is_empty());
     }
 
@@ -1822,17 +2069,25 @@ mod tests {
         pc.watcher.tick();
         // RealTimeX reads these before it quits for a server that stays down.
         let state: Value =
-            serde_json::from_str(&std::fs::read_to_string(pc.dir.path().join(STATE_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(pc.dir.path().join(STATE_FILE)).unwrap())
+                .unwrap();
         assert_eq!(state["enabled"], true);
         assert_eq!(state["state"], "watching");
         assert_eq!(state["watching"]["pid"], 100);
         pc.lease(100, Some(BACKEND_DOWN));
         pc.kill(100);
         pc.watcher.tick();
-        assert!(pc.log().contains("server down pid 100 → relaunch in 3s (1 of 3)"));
-        assert_eq!(pc.watcher.memory.exits.len(), 1, "it counts toward the crash loop");
+        assert!(pc
+            .log()
+            .contains("server down pid 100 → relaunch in 3s (1 of 3)"));
+        assert_eq!(
+            pc.watcher.memory.exits.len(),
+            1,
+            "it counts toward the crash loop"
+        );
         let state: Value =
-            serde_json::from_str(&std::fs::read_to_string(pc.dir.path().join(STATE_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(pc.dir.path().join(STATE_FILE)).unwrap())
+                .unwrap();
         assert_eq!(state["watching"], Value::Null);
         pc.expire();
         pc.watcher.tick();
@@ -1841,7 +2096,8 @@ mod tests {
         lock(&pc.watcher.shared).status = Some(json!({ "reopenRealtimex": false }));
         pc.watcher.tick();
         let state: Value =
-            serde_json::from_str(&std::fs::read_to_string(pc.dir.path().join(STATE_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(pc.dir.path().join(STATE_FILE)).unwrap())
+                .unwrap();
         assert_eq!(state["enabled"], false);
     }
 
@@ -1855,13 +2111,20 @@ mod tests {
         let state = pc.state();
         assert_eq!(state["ack"]["pid"], 100);
         assert_eq!(state["ack"]["nonce"], "n-1");
-        assert!(pc.log().contains("server down pid 100; RealTimeX asked to be reopened, taking over"));
+        assert!(pc
+            .log()
+            .contains("server down pid 100; RealTimeX asked to be reopened, taking over"));
         // The app announces and quits; Link reopens it like a crash.
         pc.lease(100, Some(BACKEND_DOWN));
         pc.kill(100);
         pc.watcher.tick();
-        assert!(pc.log().contains("server down pid 100 → relaunch in 3s (1 of 3)"));
-        assert!(pc.state()["ack"]["dueMs"].is_i64(), "owed until the relaunch runs");
+        assert!(pc
+            .log()
+            .contains("server down pid 100 → relaunch in 3s (1 of 3)"));
+        assert!(
+            pc.state()["ack"]["dueMs"].is_i64(),
+            "owed until the relaunch runs"
+        );
         pc.expire();
         pc.watcher.tick();
         assert_eq!(pc.launches(), 1);
@@ -1878,7 +2141,13 @@ mod tests {
         pc.watcher.tick();
         pc.watcher.tick();
         assert_eq!(pc.state()["ack"], Value::Null);
-        assert_eq!(pc.log().matches("setting off, RealTimeX keeps its notice").count(), 1, "logged once");
+        assert_eq!(
+            pc.log()
+                .matches("setting off, RealTimeX keeps its notice")
+                .count(),
+            1,
+            "logged once"
+        );
         // Stopped after a crash loop: declined too. (A fresh watcher: turning the setting off and
         // on again would itself reset the stop.)
         let mut pc = Pretend::new();
@@ -1888,7 +2157,9 @@ mod tests {
         pc.request(100, "n-2");
         pc.watcher.tick();
         assert_eq!(pc.state()["ack"], Value::Null);
-        assert!(pc.log().contains("crash loop, stopped, RealTimeX keeps its notice"));
+        assert!(pc
+            .log()
+            .contains("crash loop, stopped, RealTimeX keeps its notice"));
         // Three exits already in the window: this one would be the 4th, so Link wouldn't reopen
         // it, and it doesn't let the app close.
         let mut pc = Pretend::new();
@@ -1899,7 +2170,9 @@ mod tests {
         pc.request(100, "n-3");
         pc.watcher.tick();
         assert_eq!(pc.state()["ack"], Value::Null);
-        assert!(pc.log().contains("a reopening now would reach the crash-loop limit, RealTimeX keeps its notice"));
+        assert!(pc.log().contains(
+            "a reopening now would reach the crash-loop limit, RealTimeX keeps its notice"
+        ));
         // Two in the window: the 3rd is still reopened, so it answers.
         let mut pc = Pretend::new();
         pc.watcher.memory.exits = vec![now - 2 * 60_000, now - 60_000];
@@ -1922,8 +2195,13 @@ mod tests {
         pc.kill(100);
         pc.restart_link();
         pc.watcher.tick();
-        assert!(pc.watcher.pending.is_some(), "the owed reopening survived the restart");
-        assert!(pc.log().contains("server down pid 100 → relaunch in 3s (1 of 3)"));
+        assert!(
+            pc.watcher.pending.is_some(),
+            "the owed reopening survived the restart"
+        );
+        assert!(pc
+            .log()
+            .contains("server down pid 100 → relaunch in 3s (1 of 3)"));
         pc.expire();
         pc.watcher.tick();
         assert_eq!(pc.launches(), 1);
@@ -1963,12 +2241,17 @@ mod tests {
         pc.watcher.tick();
         assert!(pc.watcher.pending.is_some());
         assert_eq!(pc.watcher.memory.exits.len(), 1);
-        assert!(pc.state()["ack"]["dueMs"].is_i64(), "the owed relaunch is on disk");
+        assert!(
+            pc.state()["ack"]["dueMs"].is_i64(),
+            "the owed relaunch is on disk"
+        );
         pc.restart_link();
         pc.watcher.tick();
         assert!(pc.watcher.pending.is_some(), "restored");
         assert_eq!(pc.watcher.memory.exits.len(), 1, "not counted again");
-        assert!(pc.log().contains("relaunch still owed after a Link restart"));
+        assert!(pc
+            .log()
+            .contains("relaunch still owed after a Link restart"));
         pc.expire();
         pc.watcher.tick();
         for _ in 0..3 {
@@ -1996,14 +2279,20 @@ mod tests {
         pc.kill(100);
         pc.watcher.tick();
         assert!(pc.watcher.pending.is_some());
-        assert!(pc.log().contains("server down pid 100 → relaunch in 30s (3 of 3)"));
+        assert!(pc
+            .log()
+            .contains("server down pid 100 → relaunch in 30s (3 of 3)"));
         pc
     }
 
     /// The lease's mtime, set back to `ms` (a write in an earlier second than the deadline).
     fn age_lease(pc: &Pretend, ms: i64) {
-        let file = std::fs::File::options().write(true).open(pc.dir.path().join(LEASE_FILE)).unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_millis(ms as u64)).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(pc.dir.path().join(LEASE_FILE))
+            .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(ms as u64))
+            .unwrap();
     }
 
     #[test]
@@ -2016,7 +2305,11 @@ mod tests {
         pc.restart_link();
         pc.watcher.tick();
         assert!(pc.watcher.pending.is_some(), "restored");
-        assert_eq!(pc.watcher.pending.as_ref().unwrap().died_ms, died, "the death time, not the deadline");
+        assert_eq!(
+            pc.watcher.pending.as_ref().unwrap().died_ms,
+            died,
+            "the death time, not the deadline"
+        );
         // A replacement starts and quits; its lease is written well before the deadline.
         pc.start(200);
         pc.lease(200, Some("quit"));
@@ -2028,7 +2321,10 @@ mod tests {
         assert_eq!(pc.launches(), 0, "the explicit Quit is honoured");
         assert!(pc.watcher.pending.is_none());
         assert_eq!(pc.state()["ack"], Value::Null);
-        assert!(pc.watcher.memory.exits.is_empty(), "an intended exit starts the count again");
+        assert!(
+            pc.watcher.memory.exits.is_empty(),
+            "an intended exit starts the count again"
+        );
     }
 
     #[test]
@@ -2048,7 +2344,9 @@ mod tests {
         assert!(pc.watcher.pending.is_none());
         assert_eq!(pc.state()["ack"], Value::Null);
         assert!(pc.watcher.memory.exits.is_empty());
-        assert!(pc.log().contains("intended exit pid 200 (quit); relaunch cancelled"));
+        assert!(pc
+            .log()
+            .contains("intended exit pid 200 (quit); relaunch cancelled"));
     }
 
     #[test]
@@ -2067,7 +2365,9 @@ mod tests {
         // A later crash is an ordinary one, not an owed server-down reopen.
         pc.kill(100);
         pc.watcher.tick();
-        assert!(pc.log().contains("unannounced exit pid 100 → relaunch in 3s (1 of 3)"));
+        assert!(pc
+            .log()
+            .contains("unannounced exit pid 100 → relaunch in 3s (1 of 3)"));
     }
 
     #[test]
@@ -2101,7 +2401,9 @@ mod tests {
         let state = pc.state();
         assert_eq!(state["ack"], Value::Null);
         assert_eq!(state["enabled"], false);
-        assert!(pc.log().contains("server down pid 100; setting off, answer withdrawn"));
+        assert!(pc
+            .log()
+            .contains("server down pid 100; setting off, answer withdrawn"));
         // And it isn't answered again while off.
         pc.watcher.tick();
         assert_eq!(pc.state()["ack"], Value::Null);
@@ -2126,9 +2428,18 @@ mod tests {
     fn the_lease_carries_a_restart_request_only_for_a_server_down() {
         let mut body = good();
         body["restart"] = json!({ "reason": BACKEND_DOWN, "nonce": "abc-123", "at": "x" });
-        assert_eq!(parse_lease(&lease_json(body.clone())).unwrap().restart.as_deref(), Some("abc-123"));
+        assert_eq!(
+            parse_lease(&lease_json(body.clone()))
+                .unwrap()
+                .restart
+                .as_deref(),
+            Some("abc-123")
+        );
         body["restart"]["reason"] = json!("other");
-        assert_eq!(parse_lease(&lease_json(body.clone())).unwrap().restart, None);
+        assert_eq!(
+            parse_lease(&lease_json(body.clone())).unwrap().restart,
+            None
+        );
         body["restart"] = json!({ "reason": BACKEND_DOWN, "nonce": "" });
         assert_eq!(parse_lease(&lease_json(body)).unwrap().restart, None);
     }
@@ -2138,25 +2449,56 @@ mod tests {
         let file = |pid: u32, exit: Option<&str>, mtime_ms: i64| LeaseFile {
             mtime_ms,
             size: 100,
-            lease: Some(Lease { pid, version: None, exit: exit.map(str::to_string), restart: None }),
+            lease: Some(Lease {
+                pid,
+                version: None,
+                exit: exit.map(str::to_string),
+                restart: None,
+            }),
         };
         let died = 1_762_743_600_500;
         assert_eq!(replacement(None, 100, died), Replacement::None);
         // The dead pid's own lease, announced or not, is not a replacement.
-        assert_eq!(replacement(Some(&file(100, None, died + 5_000)), 100, died), Replacement::None);
-        assert_eq!(replacement(Some(&file(100, Some("quit"), died + 5_000)), 100, died), Replacement::None);
+        assert_eq!(
+            replacement(Some(&file(100, None, died + 5_000)), 100, died),
+            Replacement::None
+        );
+        assert_eq!(
+            replacement(Some(&file(100, Some("quit"), died + 5_000)), 100, died),
+            Replacement::None
+        );
         // Another pid, written before the death: left over, not a replacement.
-        assert_eq!(replacement(Some(&file(200, Some("quit"), died - 2_000)), 100, died), Replacement::None);
+        assert_eq!(
+            replacement(Some(&file(200, Some("quit"), died - 2_000)), 100, died),
+            Replacement::None
+        );
         // Another pid, written since.
         assert_eq!(
             replacement(Some(&file(200, Some("quit"), died + 2_000)), 100, died),
-            Replacement::Intended { pid: 200, reason: "quit".into() }
+            Replacement::Intended {
+                pid: 200,
+                reason: "quit".into()
+            }
         );
-        assert_eq!(replacement(Some(&file(200, None, died + 2_000)), 100, died), Replacement::Candidate);
+        assert_eq!(
+            replacement(Some(&file(200, None, died + 2_000)), 100, died),
+            Replacement::Candidate
+        );
         // A replacement whose server went down too doesn't cancel the relaunch.
-        assert_eq!(replacement(Some(&file(200, Some(BACKEND_DOWN), died + 2_000)), 100, died), Replacement::None);
+        assert_eq!(
+            replacement(
+                Some(&file(200, Some(BACKEND_DOWN), died + 2_000)),
+                100,
+                died
+            ),
+            Replacement::None
+        );
         // A lease that doesn't parse is nothing.
-        let unreadable = LeaseFile { mtime_ms: died + 2_000, size: 5, lease: None };
+        let unreadable = LeaseFile {
+            mtime_ms: died + 2_000,
+            size: 5,
+            lease: None,
+        };
         assert_eq!(replacement(Some(&unreadable), 100, died), Replacement::None);
     }
 

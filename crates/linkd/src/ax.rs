@@ -139,15 +139,31 @@ fn runner_failure(error: ApiError, acting: bool) -> ApiError {
 }
 
 /// A reading CLI call within `budget`.
-async fn read_cli<D: Desktop>(desktop: &D, argv: Vec<String>, timeout: Duration, budget: Budget) -> ApiResult<Value> {
+async fn read_cli<D: Desktop>(
+    desktop: &D,
+    argv: Vec<String>,
+    timeout: Duration,
+    budget: Budget,
+) -> ApiResult<Value> {
     let timeout = budget.cap(timeout).ok_or_else(out_of_time)?;
-    desktop.cli(argv, timeout).await.map_err(|error| runner_failure(error, false))
+    desktop
+        .cli(argv, timeout)
+        .await
+        .map_err(|error| runner_failure(error, false))
 }
 
 /// An acting CLI call within `budget`.
-async fn act_cli<D: Desktop>(desktop: &D, argv: Vec<String>, timeout: Duration, budget: Budget) -> ApiResult<Value> {
+async fn act_cli<D: Desktop>(
+    desktop: &D,
+    argv: Vec<String>,
+    timeout: Duration,
+    budget: Budget,
+) -> ApiResult<Value> {
     let timeout = budget.cap(timeout).ok_or_else(out_of_time)?;
-    desktop.cli(argv, timeout).await.map_err(|error| runner_failure(error, true))
+    desktop
+        .cli(argv, timeout)
+        .await
+        .map_err(|error| runner_failure(error, true))
 }
 
 /// The actions an element may be asked for, exactly (§2.3).
@@ -221,7 +237,9 @@ impl Caller {
                 "X-RTX-Caller is required: {\"id\":\"<workspaceId>:<threadId>\",\"name\":\"<thread name>\"}",
             )
         };
-        let text = header.filter(|h| !h.is_empty() && h.len() <= 512).ok_or_else(refused)?;
+        let text = header
+            .filter(|h| !h.is_empty() && h.len() <= 512)
+            .ok_or_else(refused)?;
         let value: Value = serde_json::from_str(text).map_err(|_| refused())?;
         let id = value
             .get("id")
@@ -229,7 +247,11 @@ impl Caller {
             .map(str::trim)
             .filter(|id| !id.is_empty() && id.len() <= 256)
             .ok_or_else(refused)?;
-        let name = value.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         Ok(Self {
             owner: format!("local:{id}"),
             who: Who::local(id, name),
@@ -400,7 +422,12 @@ fn truncated(text: &str) -> (String, bool) {
 
 /// Roles that are password fields by themselves. agent-desktop 1.0.2 reports these as
 /// `textfield` plus the `secure` state; a raw role is honoured too, should one ever come through.
-const SECRET_ROLES: [&str; 4] = ["passwordtext", "securetextfield", "axsecuretextfield", "password"];
+const SECRET_ROLES: [&str; 4] = [
+    "passwordtext",
+    "securetextfield",
+    "axsecuretextfield",
+    "password",
+];
 
 /// A password field, by any reliable signal agent-desktop 1.0.2 gives (§2.5, G2): the `secure`
 /// state, which its state vocabulary (`core/src/tree/state.rs`) sets from the platform's own
@@ -440,9 +467,13 @@ pub fn place(frame: [f64; 4], displays: &[Value], points: bool) -> Option<Value>
             let scale = number(display, "scale");
             let scale = if points && scale > 0.0 { scale } else { 1.0 };
             let (dx, dy) = (number(display, "x"), number(display, "y"));
-            let (dw, dh) = (number(display, "width") / scale, number(display, "height") / scale);
-            let overlap =
-                |a: f64, size: f64, b: f64, other: f64| ((a + size).min(b + other) - a.max(b)).max(0.0);
+            let (dw, dh) = (
+                number(display, "width") / scale,
+                number(display, "height") / scale,
+            );
+            let overlap = |a: f64, size: f64, b: f64, other: f64| {
+                ((a + size).min(b + other) - a.max(b)).max(0.0)
+            };
             let area = overlap(x, width, dx, dw) * overlap(y, height, dy, dh);
             (area > 0.0).then_some((area, display, scale, dx, dy))
         })
@@ -485,7 +516,11 @@ impl Walk<'_> {
     pub fn node(&mut self, raw: &Value, deep: bool) -> Value {
         self.nodes += 1;
         let secret = is_secret(raw);
-        let role = raw.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+        let role = raw
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let mut node = Map::new();
         let reference = raw
             .get("ref_id")
@@ -610,7 +645,9 @@ impl Ax {
     /// The ref as given to `owner`; anyone else's, unknown or expired is `stale-ref`.
     pub fn lookup(&self, owner: &str, reference: &str) -> ApiResult<RefEntry> {
         if !is_ref(reference) {
-            return Err(ApiError::bad_request("ref must be a ref from snapshot or find (@…:e<n>)"));
+            return Err(ApiError::bad_request(
+                "ref must be a ref from snapshot or find (@…:e<n>)",
+            ));
         }
         let map = self.refs();
         match map.get(&(owner.to_string(), reference.to_string())) {
@@ -689,7 +726,11 @@ pub trait Desktop: Sync {
     fn windows(&self) -> impl Future<Output = ApiResult<Value>> + Send;
     fn displays(&self) -> impl Future<Output = ApiResult<Vec<Value>>> + Send;
     /// agent-desktop's envelope (ok or not) for `argv`.
-    fn cli(&self, argv: Vec<String>, timeout: Duration) -> impl Future<Output = ApiResult<Value>> + Send;
+    fn cli(
+        &self,
+        argv: Vec<String>,
+        timeout: Duration,
+    ) -> impl Future<Output = ApiResult<Value>> + Send;
     /// Click the centre of `bounds` (moving the real pointer), then paste `text`.
     fn paste_at(&self, bounds: &Value, text: &str) -> impl Future<Output = ApiResult<()>> + Send;
 }
@@ -744,7 +785,9 @@ impl Desktop for Live<'_> {
         .into_iter()
         .find(|d| d.get("id").and_then(Value::as_str) == display)
         .map(|d| (d["width"].clone(), d["height"].clone()))
-        .ok_or_else(|| ApiError::coded(404, "display-not-found", "The element's display is gone"))?;
+        .ok_or_else(|| {
+            ApiError::coded(404, "display-not-found", "The element's display is gone")
+        })?;
         // Native pixels of that display: the action path's own space.
         let actions = json!([
             { "type": "click", "x": n("x") + n("width") / 2.0, "y": n("y") + n("height") / 2.0,
@@ -760,7 +803,9 @@ impl Desktop for Live<'_> {
 // --- the operations -------------------------------------------------------------------------
 
 fn text_field<'a>(body: &'a Value, name: &str) -> Option<&'a str> {
-    body.get(name).and_then(Value::as_str).filter(|s| !s.is_empty())
+    body.get(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 /// A window of Link's list, with the id agent-desktop knows it by.
@@ -786,7 +831,12 @@ fn listed(windows: &Value) -> Vec<Value> {
 /// `windows/src/system/window/window_ops.rs`, while Link's own `w:` id is hex); X11 by pid (and
 /// title when one app has several), since agent-desktop lists AT-SPI windows there; `a:` ids
 /// from the Wayland list.
-pub async fn target<D: Desktop>(desktop: &D, ax: &Ax, id: &str, budget: Budget) -> ApiResult<Target> {
+pub async fn target<D: Desktop>(
+    desktop: &D,
+    ax: &Ax,
+    id: &str,
+    budget: Budget,
+) -> ApiResult<Target> {
     let not_found = || {
         ApiError::coded(
             404,
@@ -825,8 +875,9 @@ pub async fn target<D: Desktop>(desktop: &D, ax: &Ax, id: &str, budget: Budget) 
         WindowId::Win(hwnd) => format!("w-{hwnd}"),
         WindowId::X11(_) => {
             let title = window["title"].as_str().unwrap_or("");
-            let list = data(&read_cli(desktop, vec!["list-windows".into()], LIST_TIMEOUT, budget).await?)
-                .map_err(|e| map_error(&e, false, None))?;
+            let list =
+                data(&read_cli(desktop, vec!["list-windows".into()], LIST_TIMEOUT, budget).await?)
+                    .map_err(|e| map_error(&e, false, None))?;
             let theirs: Vec<&Value> = list
                 .as_array()
                 .into_iter()
@@ -836,7 +887,8 @@ pub async fn target<D: Desktop>(desktop: &D, ax: &Ax, id: &str, budget: Budget) 
             let chosen = match theirs.as_slice() {
                 [one] => Some(*one),
                 many => {
-                    let titled: Vec<&&Value> = many.iter().filter(|w| w["title"] == title).collect();
+                    let titled: Vec<&&Value> =
+                        many.iter().filter(|w| w["title"] == title).collect();
                     match titled.as_slice() {
                         [one] => Some(**one),
                         _ => None,
@@ -894,7 +946,9 @@ async fn wayland_listed<D: Desktop>(desktop: &D, ax: &Ax, budget: Budget) -> Api
 pub async fn windows<D: Desktop>(desktop: &D, ax: &Ax) -> ApiResult<Vec<Value>> {
     match desktop.windows().await {
         Ok(answer) => Ok(listed(&answer)),
-        Err(error) if error.code.as_deref() == Some("unsupported") => wayland_windows(desktop, ax).await,
+        Err(error) if error.code.as_deref() == Some("unsupported") => {
+            wayland_windows(desktop, ax).await
+        }
         Err(error) => Err(error),
     }
 }
@@ -906,9 +960,13 @@ pub async fn apps<D: Desktop>(desktop: &D, ax: &Ax) -> ApiResult<Value> {
         if window.get("minimized") == Some(&Value::Bool(true)) {
             continue;
         }
-        let shown = json!({ "id": window["id"], "title": window["title"], "display": window["display"] });
+        let shown =
+            json!({ "id": window["id"], "title": window["title"], "display": window["display"] });
         let key = (window["app"].clone(), window["pid"].clone());
-        match apps.iter_mut().find(|a| (a["app"].clone(), a["pid"].clone()) == key) {
+        match apps
+            .iter_mut()
+            .find(|a| (a["app"].clone(), a["pid"].clone()) == key)
+        {
             Some(app) => {
                 if let Some(list) = app["windows"].as_array_mut() {
                     list.push(shown);
@@ -959,9 +1017,11 @@ fn no_tree_reason(target: &Target) -> &'static str {
 
 fn browser_like(app: &str) -> bool {
     let app = app.to_ascii_lowercase();
-    ["chrom", "electron", "firefox", "code", "slack", "discord", "brave", "edge"]
-        .iter()
-        .any(|name| app.contains(name))
+    [
+        "chrom", "electron", "firefox", "code", "slack", "discord", "brave", "edge",
+    ]
+    .iter()
+    .any(|name| app.contains(name))
 }
 
 fn depth_of(body: &Value) -> ApiResult<u64> {
@@ -976,8 +1036,14 @@ fn depth_of(body: &Value) -> ApiResult<u64> {
 }
 
 /// `POST ax/snapshot {window, maxDepth=50, interactive=true, root?}`.
-pub async fn snapshot<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &Value) -> ApiResult<(Value, Target)> {
-    let window = text_field(body, "window").ok_or_else(|| ApiError::bad_request("window is required"))?;
+pub async fn snapshot<D: Desktop>(
+    desktop: &D,
+    ax: &Ax,
+    caller: &Caller,
+    body: &Value,
+) -> ApiResult<(Value, Target)> {
+    let window =
+        text_field(body, "window").ok_or_else(|| ApiError::bad_request("window is required"))?;
     let depth = depth_of(body)?;
     let target = target(desktop, ax, window, Budget::default()).await?;
     let mut argv = vec![
@@ -992,7 +1058,11 @@ pub async fn snapshot<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &
     if let Some(root) = text_field(body, "root") {
         let entry = ax.lookup(&caller.owner, root)?;
         if entry.window != target.window {
-            return Err(ApiError::coded(409, "stale-ref", "root is from another window"));
+            return Err(ApiError::coded(
+                409,
+                "stale-ref",
+                "root is from another window",
+            ));
         }
         argv.push(format!("--root={root}"));
     }
@@ -1038,8 +1108,14 @@ pub async fn snapshot<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &
 
 /// `POST ax/find {window, role?, name?, text?, exact?, limit=20 (≤50)}` → `{matches}` (no
 /// children). `exact: true`: the name or text whole, not a part of it.
-pub async fn find<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &Value) -> ApiResult<(Value, Target)> {
-    let window = text_field(body, "window").ok_or_else(|| ApiError::bad_request("window is required"))?;
+pub async fn find<D: Desktop>(
+    desktop: &D,
+    ax: &Ax,
+    caller: &Caller,
+    body: &Value,
+) -> ApiResult<(Value, Target)> {
+    let window =
+        text_field(body, "window").ok_or_else(|| ApiError::bad_request("window is required"))?;
     let limit = match body.get("limit") {
         None | Some(Value::Null) => FIND_LIMIT_DEFAULT,
         Some(value) => value
@@ -1061,7 +1137,10 @@ async fn find_in<D: Desktop>(
     limit: u64,
     budget: Budget,
 ) -> ApiResult<Vec<Value>> {
-    let mut argv = vec!["find".to_string(), format!("--window-id={}", target.cli_window)];
+    let mut argv = vec![
+        "find".to_string(),
+        format!("--window-id={}", target.cli_window),
+    ];
     let mut any = false;
     for name in ["role", "name", "text"] {
         if let Some(value) = text_field(query, name) {
@@ -1076,10 +1155,16 @@ async fn find_in<D: Desktop>(
         argv.push("--exact".into());
     }
     argv.push(format!("--limit={limit}"));
-    let answer = data(&read_cli(desktop, argv, READ_TIMEOUT, budget).await?).map_err(|e| map_error(&e, false, None))?;
+    let answer = data(&read_cli(desktop, argv, READ_TIMEOUT, budget).await?)
+        .map_err(|e| map_error(&e, false, None))?;
     let raw: Vec<Value> = match answer.get("matches").and_then(Value::as_array) {
         Some(list) => list.clone(),
-        None => answer.get("match").cloned().into_iter().filter(|m| !m.is_null()).collect(),
+        None => answer
+            .get("match")
+            .cloned()
+            .into_iter()
+            .filter(|m| !m.is_null())
+            .collect(),
     };
     // agent-desktop 1.0.2 gives bounds only for matches without a ref; place them when it does.
     // A ref's bounds are read when needs-pixels wants them (`bounds_for`).
@@ -1105,7 +1190,10 @@ async fn find_in<D: Desktop>(
             let mut node = walk.node(m, false);
             // agent-desktop 1.0.2's find gives no actions: what the role takes, for an
             // interactive element (its ref still allows any action, as unknown).
-            let advertised = m.get("available_actions").or_else(|| m.get("actions")).is_some();
+            let advertised = m
+                .get("available_actions")
+                .or_else(|| m.get("actions"))
+                .is_some();
             if !advertised && m.get("interactive") == Some(&Value::Bool(true)) {
                 node["actions"] = json!(likely_actions(node["role"].as_str().unwrap_or("")));
             }
@@ -1125,7 +1213,9 @@ fn likely_actions(role: &str) -> Vec<&'static str> {
         .collect::<String>()
         .to_ascii_lowercase();
     match role.as_str() {
-        "button" | "link" | "menuitem" | "listitem" | "treeitem" | "cell" | "image" => vec!["click"],
+        "button" | "link" | "menuitem" | "listitem" | "treeitem" | "cell" | "image" => {
+            vec!["click"]
+        }
         "checkbox" | "switch" | "togglebutton" | "radiobutton" => vec!["click", "toggle"],
         "textfield" | "searchfield" | "textarea" | "securetextfield" | "passwordtext" => {
             vec!["click", "set-value", "type"]
@@ -1164,15 +1254,23 @@ async fn exactly_one<D: Desktop>(
 fn exact_match<'a>(matches: &'a [Value], query: &Value) -> Option<&'a Value> {
     let wanted = text_field(query, "name")?.trim().to_lowercase();
     let mut exact = matches.iter().filter(|m| {
-        m["name"].as_str().is_some_and(|name| name.trim().to_lowercase() == wanted)
+        m["name"]
+            .as_str()
+            .is_some_and(|name| name.trim().to_lowercase() == wanted)
     });
     let one = exact.next()?;
     exact.next().is_none().then_some(one)
 }
 
 /// `POST ax/get {ref, property: value|name|states|bounds}` → `{ref, property, value, secret?}`.
-pub async fn get<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &Value) -> ApiResult<(Value, RefEntry)> {
-    let reference = text_field(body, "ref").ok_or_else(|| ApiError::bad_request("ref is required"))?;
+pub async fn get<D: Desktop>(
+    desktop: &D,
+    ax: &Ax,
+    caller: &Caller,
+    body: &Value,
+) -> ApiResult<(Value, RefEntry)> {
+    let reference =
+        text_field(body, "ref").ok_or_else(|| ApiError::bad_request("ref is required"))?;
     let property = text_field(body, "property").unwrap_or("value");
     let entry = ax.lookup(&caller.owner, reference)?;
     let value = get_property(desktop, &entry, reference, property, Budget::default()).await?;
@@ -1214,7 +1312,11 @@ async fn get_property<D: Desktop>(
         "name" => "title",
         "states" => "states",
         "bounds" => "bounds",
-        _ => return Err(ApiError::bad_request("property must be value, name, states or bounds")),
+        _ => {
+            return Err(ApiError::bad_request(
+                "property must be value, name, states or bounds",
+            ))
+        }
     };
     // A password's value: never read, never returned (§2.5).
     if entry.secret && property == "value" {
@@ -1226,7 +1328,8 @@ async fn get_property<D: Desktop>(
         "--".to_string(),
         reference.to_string(),
     ];
-    let answer = data(&read_cli(desktop, argv, READ_TIMEOUT, budget).await?).map_err(|e| map_error(&e, false, None))?;
+    let answer = data(&read_cli(desktop, argv, READ_TIMEOUT, budget).await?)
+        .map_err(|e| map_error(&e, false, None))?;
     let value = answer.get("value").cloned().unwrap_or(Value::Null);
     Ok(match property {
         "bounds" => {
@@ -1251,7 +1354,12 @@ fn landed(answer: &Value) -> Delivery {
 
 /// The element's bounds for a pixel fallback: from its snapshot, else read now (a ref from
 /// `find` has none: agent-desktop 1.0.2 gives bounds only for matches without a ref).
-async fn bounds_for<D: Desktop>(desktop: &D, entry: &RefEntry, reference: &str, budget: Budget) -> Option<Value> {
+async fn bounds_for<D: Desktop>(
+    desktop: &D,
+    entry: &RefEntry,
+    reference: &str,
+    budget: Budget,
+) -> Option<Value> {
     if let Some(bounds) = &entry.bounds {
         return Some(bounds.clone());
     }
@@ -1307,14 +1415,31 @@ pub async fn act_on<D: Desktop>(
         (true, None) => return Err(ApiError::bad_request(format!("{action} needs value"))),
         (false, _) => None,
     };
-    let advertised = |name: &str| entry.actions.as_ref().is_none_or(|list| list.iter().any(|a| a == name));
+    let advertised = |name: &str| {
+        entry
+            .actions
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|a| a == name))
+    };
     if action == "type" {
-        return type_chain(desktop, entry, reference, value.unwrap_or(""), pixels_allowed, budget).await;
+        return type_chain(
+            desktop,
+            entry,
+            reference,
+            value.unwrap_or(""),
+            pixels_allowed,
+            budget,
+        )
+        .await;
     }
     // Not something this element does: the agent clicks its centre instead.
     if !advertised(action) {
-        let error = ApiError::coded(422, "needs-pixels", format!("This element can't {action} through accessibility"))
-            .with_delivery(Delivery::None);
+        let error = ApiError::coded(
+            422,
+            "needs-pixels",
+            format!("This element can't {action} through accessibility"),
+        )
+        .with_delivery(Delivery::None);
         return Err(needs_pixels(desktop, entry, reference, budget, error).await);
     }
     let mut argv = vec![action.to_string(), "--".to_string(), reference.to_string()];
@@ -1325,7 +1450,11 @@ pub async fn act_on<D: Desktop>(
     match data(&envelope) {
         Ok(answer) => Ok(Acted {
             // How text went in; any other action went through accessibility as itself.
-            via: if action == "set-value" { "set-value" } else { "accessibility" },
+            via: if action == "set-value" {
+                "set-value"
+            } else {
+                "accessibility"
+            },
             delivery: landed(&answer),
             value: read_back(&answer, entry),
         }),
@@ -1357,10 +1486,14 @@ fn appendable(old: &str, text: &str) -> bool {
 }
 
 fn may_have_typed() -> ApiError {
-    ApiError::coded(409, "ax-failed", "The text may have been typed; it wasn't verified")
-        .with_delivery(Delivery::Unknown)
-        .with_retry(Retry::No)
-        .with_suggestion("Read the value with get, then use set-value.")
+    ApiError::coded(
+        409,
+        "ax-failed",
+        "The text may have been typed; it wasn't verified",
+    )
+    .with_delivery(Delivery::Unknown)
+    .with_retry(Retry::No)
+    .with_suggestion("Read the value with get, then use set-value.")
 }
 
 /// §2.4.3: `type`; else (nothing delivered, and the element can be set, and its value is
@@ -1399,13 +1532,19 @@ async fn type_chain<D: Desktop>(
     if refused.may_have_landed() {
         return Err(may_have_typed());
     }
-    if !matches!(refused.code.as_str(), "POLICY_DENIED" | "ACTION_NOT_SUPPORTED") {
+    if !matches!(
+        refused.code.as_str(),
+        "POLICY_DENIED" | "ACTION_NOT_SUPPORTED"
+    ) {
         return Err(map_error(&refused, true, entry.bounds.as_ref()));
     }
     // 2. set-value with the text appended (at the end, not the caret). It rewrites the whole
     // field, so only from a value read whole, and only to one that can be read back whole;
     // otherwise nothing is written here and the chain goes on.
-    let settable = entry.actions.as_ref().is_some_and(|a| a.iter().any(|x| x == "set-value"));
+    let settable = entry
+        .actions
+        .as_ref()
+        .is_some_and(|a| a.iter().any(|x| x == "set-value"));
     if settable && !entry.secret {
         let old = match get_property(desktop, entry, reference, "value", budget).await {
             Ok(Value::String(old)) if appendable(&old, text) => Some(old),
@@ -1415,7 +1554,12 @@ async fn type_chain<D: Desktop>(
             let wanted = format!("{old}{text}");
             let set = act_cli(
                 desktop,
-                vec!["set-value".into(), "--".into(), reference.into(), wanted.clone()],
+                vec![
+                    "set-value".into(),
+                    "--".into(),
+                    reference.into(),
+                    wanted.clone(),
+                ],
                 ACT_TIMEOUT,
                 budget,
             )
@@ -1443,13 +1587,14 @@ async fn type_chain<D: Desktop>(
     let bounds = bounds_for(desktop, entry, reference, budget).await;
     if pixels_allowed {
         if let Some(bounds) = &bounds {
-            desktop.paste_at(bounds, text).await.map_err(|error| {
-                ApiError {
+            desktop
+                .paste_at(bounds, text)
+                .await
+                .map_err(|error| ApiError {
                     delivery: Some(Delivery::Unknown),
                     retry: Some(Retry::No),
                     ..error
-                }
-            })?;
+                })?;
             return Ok(Acted {
                 via: "paste",
                 delivery: Delivery::Unknown,
@@ -1458,8 +1603,12 @@ async fn type_chain<D: Desktop>(
         }
     }
     // 4. The agent does it with pixels.
-    let mut error = ApiError::coded(422, "needs-pixels", "This element takes no typing through accessibility")
-        .with_delivery(Delivery::None);
+    let mut error = ApiError::coded(
+        422,
+        "needs-pixels",
+        "This element takes no typing through accessibility",
+    )
+    .with_delivery(Delivery::None);
     match bounds {
         Some(bounds) => {
             let display = bounds.get("display").cloned();
@@ -1471,12 +1620,28 @@ async fn type_chain<D: Desktop>(
 }
 
 /// `POST ax/act {ref, action, value?}` → `{ref, action, via, delivery, value?}`.
-pub async fn act<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &Value) -> ApiResult<(Value, RefEntry, &'static str)> {
-    let reference = text_field(body, "ref").ok_or_else(|| ApiError::bad_request("ref is required"))?;
-    let action = text_field(body, "action").ok_or_else(|| ApiError::bad_request("action is required"))?;
+pub async fn act<D: Desktop>(
+    desktop: &D,
+    ax: &Ax,
+    caller: &Caller,
+    body: &Value,
+) -> ApiResult<(Value, RefEntry, &'static str)> {
+    let reference =
+        text_field(body, "ref").ok_or_else(|| ApiError::bad_request("ref is required"))?;
+    let action =
+        text_field(body, "action").ok_or_else(|| ApiError::bad_request("action is required"))?;
     let value = body.get("value").and_then(Value::as_str);
     let entry = ax.lookup(&caller.owner, reference)?;
-    let acted = act_on(desktop, &entry, reference, action, value, PIXELS_ALLOWED, Budget::default()).await?;
+    let acted = act_on(
+        desktop,
+        &entry,
+        reference,
+        action,
+        value,
+        PIXELS_ALLOWED,
+        Budget::default(),
+    )
+    .await?;
     let via = acted.via;
     let answer = acted_json(reference, action, &entry.role, acted);
     Ok((answer, entry, via))
@@ -1484,14 +1649,20 @@ pub async fn act<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &Value
 
 /// What a batch step is.
 enum Step<'a> {
-    Find { query: &'a Value, then: Option<&'a Value> },
+    Find {
+        query: &'a Value,
+        then: Option<&'a Value>,
+    },
     Act(&'a Value),
     Get(&'a Value),
 }
 
 fn step_of(step: &Value) -> ApiResult<Step<'_>> {
     if let Some(query) = step.get("find") {
-        return Ok(Step::Find { query, then: step.get("then") });
+        return Ok(Step::Find {
+            query,
+            then: step.get("then"),
+        });
     }
     if let Some(act) = step.get("act") {
         return Ok(Step::Act(act));
@@ -1499,7 +1670,9 @@ fn step_of(step: &Value) -> ApiResult<Step<'_>> {
     if let Some(get) = step.get("get") {
         return Ok(Step::Get(get));
     }
-    Err(ApiError::bad_request("each step is {find, then?}, {act} or {get}"))
+    Err(ApiError::bad_request(
+        "each step is {find, then?}, {act} or {get}",
+    ))
 }
 
 /// Whether a batch only reads (view access) or also acts (control).
@@ -1524,8 +1697,16 @@ fn error_json(error: &ApiError) -> Value {
 /// One step's activity: an act's row, or a read of the window. `via` only when the act
 /// happened (how it went in); a failed act names none.
 pub enum Note {
-    Read { window: String, app: String },
-    Act { entry: Option<RefEntry>, action: String, via: Option<&'static str>, error: Option<ApiError> },
+    Read {
+        window: String,
+        app: String,
+    },
+    Act {
+        entry: Option<RefEntry>,
+        action: String,
+        via: Option<&'static str>,
+        error: Option<ApiError>,
+    },
 }
 
 /// A batch step that would run past the deadline is cut off this long after it, as rtx-linkd
@@ -1534,8 +1715,16 @@ const STEP_GRACE: Duration = ANSWER_GRACE;
 
 /// `POST ax/batch {window, steps:[…≤10], stopOnError=true}` → `{results:[{ok, data|error}]}`,
 /// within [`batch_timeout`] in all. The rows to write come back with it.
-pub async fn batch<D: Desktop>(desktop: &D, ax: &Ax, caller: &Caller, body: &Value) -> ApiResult<(Value, Vec<Note>)> {
-    let steps = body.get("steps").and_then(Value::as_array).map_or(0, Vec::len);
+pub async fn batch<D: Desktop>(
+    desktop: &D,
+    ax: &Ax,
+    caller: &Caller,
+    body: &Value,
+) -> ApiResult<(Value, Vec<Note>)> {
+    let steps = body
+        .get("steps")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     // Its CLI calls end by the deadline less the answer grace, so the whole answer is in by then
     // (the relay in front of a remote batch waits 60 s for it).
     let deadline = Instant::now() + batch_timeout(steps) - STEP_GRACE;
@@ -1556,7 +1745,8 @@ async fn batch_until<D: Desktop>(
     body: &Value,
     deadline: Instant,
 ) -> ApiResult<(Value, Vec<Note>)> {
-    let window = text_field(body, "window").ok_or_else(|| ApiError::bad_request("window is required"))?;
+    let window =
+        text_field(body, "window").ok_or_else(|| ApiError::bad_request("window is required"))?;
     let steps = body
         .get("steps")
         .and_then(Value::as_array)
@@ -1586,7 +1776,12 @@ async fn batch_until<D: Desktop>(
             Err(_) => {
                 let late = runner_failure(out_of_time(), acting);
                 if let Some((entry, action)) = step.act_target(ax, caller) {
-                    step_notes.push(Note::Act { entry, action, via: None, error: Some(late.clone()) });
+                    step_notes.push(Note::Act {
+                        entry,
+                        action,
+                        via: None,
+                        error: Some(late.clone()),
+                    });
                 }
                 Err(late)
             }
@@ -1618,10 +1813,13 @@ impl Step<'_> {
     fn act_target(&self, ax: &Ax, caller: &Caller) -> Option<(Option<RefEntry>, String)> {
         match self {
             Step::Act(act) => Some((
-                ax.lookup(&caller.owner, text_field(act, "ref").unwrap_or("")).ok(),
+                ax.lookup(&caller.owner, text_field(act, "ref").unwrap_or(""))
+                    .ok(),
                 text_field(act, "action").unwrap_or("").to_string(),
             )),
-            Step::Find { then: Some(then), .. } if !then.is_null() => {
+            Step::Find {
+                then: Some(then), ..
+            } if !then.is_null() => {
                 Some((None, text_field(then, "action").unwrap_or("").to_string()))
             }
             _ => None,
@@ -1641,7 +1839,16 @@ async fn act_step<D: Desktop>(
 ) -> ApiResult<Value> {
     let action = text_field(act, "action").unwrap_or("");
     let value = act.get("value").and_then(Value::as_str);
-    let acted = act_on(desktop, &entry, reference, action, value, PIXELS_ALLOWED, budget).await;
+    let acted = act_on(
+        desktop,
+        &entry,
+        reference,
+        action,
+        value,
+        PIXELS_ALLOWED,
+        budget,
+    )
+    .await;
     let role = entry.role.clone();
     notes.push(Note::Act {
         entry: Some(entry),
@@ -1671,7 +1878,10 @@ async fn run_step<D: Desktop>(
             if entry.window != target.window {
                 return Err(other_window());
             }
-            notes.push(Note::Read { window: target.window.clone(), app: target.app.clone() });
+            notes.push(Note::Read {
+                window: target.window.clone(),
+                app: target.app.clone(),
+            });
             let value = get_property(desktop, &entry, reference, property, budget).await?;
             Ok(get_answer(reference, property, value, &entry))
         }
@@ -1684,10 +1894,25 @@ async fn run_step<D: Desktop>(
             act_step(desktop, entry, reference, act, caller, budget, notes).await
         }
         Step::Find { query, then } => {
-            notes.push(Note::Read { window: target.window.clone(), app: target.app.clone() });
-            let matches = find_in(desktop, ax, caller, target, query, CANDIDATES as u64 + 1, budget).await?;
+            notes.push(Note::Read {
+                window: target.window.clone(),
+                app: target.app.clone(),
+            });
+            let matches = find_in(
+                desktop,
+                ax,
+                caller,
+                target,
+                query,
+                CANDIDATES as u64 + 1,
+                budget,
+            )
+            .await?;
             let exact = match matches.as_slice() {
-                [_, _, ..] if (*then).is_some_and(|t| !t.is_null()) && exact_match(&matches, query).is_some() => {
+                [_, _, ..]
+                    if (*then).is_some_and(|t| !t.is_null())
+                        && exact_match(&matches, query).is_some() =>
+                {
                     exactly_one(desktop, ax, caller, target, query, budget).await?
                 }
                 _ => None,
@@ -1744,12 +1969,20 @@ pub enum Op {
 /// Refusals before anything runs: the feature, and access (reads need view, acts control).
 fn admit(caller: &Caller, op: Op, body: &Value) -> ApiResult<()> {
     if !enabled() {
-        return Err(ApiError::coded(501, "unsupported", "The accessibility layer isn't available on this computer")
-            .with_suggestion("Use a screenshot and pixel clicks."));
+        return Err(ApiError::coded(
+            501,
+            "unsupported",
+            "The accessibility layer isn't available on this computer",
+        )
+        .with_suggestion("Use a screenshot and pixel clicks."));
     }
     let acts = op == Op::Act || (op == Op::Batch && batch_acts(body));
     if acts && !caller.control {
-        return Err(ApiError::coded(403, "view-only", "This client is not allowed to control"));
+        return Err(ApiError::coded(
+            403,
+            "view-only",
+            "This client is not allowed to control",
+        ));
     }
     Ok(())
 }
@@ -1776,7 +2009,14 @@ pub async fn serve(
     result.map_err(|error| for_caller(error, caller))
 }
 
-pub async fn run<D: Desktop>(desktop: &D, ax: &Ax, audit: &Audit, caller: &Caller, op: Op, body: &Value) -> ApiResult<Value> {
+pub async fn run<D: Desktop>(
+    desktop: &D,
+    ax: &Ax,
+    audit: &Audit,
+    caller: &Caller,
+    op: Op,
+    body: &Value,
+) -> ApiResult<Value> {
     let read_failed = |error: &ApiError, window: &str| {
         audit.note(
             caller.who.clone(),
@@ -1787,8 +2027,18 @@ pub async fn run<D: Desktop>(desktop: &D, ax: &Ax, audit: &Audit, caller: &Calle
         );
     };
     if let Err(error) = admit(caller, op, body) {
-        let kind = if matches!(op, Op::Act) || (op == Op::Batch && batch_acts(body)) { "ax-act" } else { "ax-read" };
-        audit.note(caller.who.clone(), kind, Outcome::of_status(error.status), Some(&error.code_or_status()), json!({}));
+        let kind = if matches!(op, Op::Act) || (op == Op::Batch && batch_acts(body)) {
+            "ax-act"
+        } else {
+            "ax-read"
+        };
+        audit.note(
+            caller.who.clone(),
+            kind,
+            Outcome::of_status(error.status),
+            Some(&error.code_or_status()),
+            json!({}),
+        );
         return Err(error);
     }
     match op {
@@ -1801,7 +2051,9 @@ pub async fn run<D: Desktop>(desktop: &D, ax: &Ax, audit: &Audit, caller: &Calle
             answer
         }
         Op::Windows => {
-            let answer = windows(desktop, ax).await.map(|list| json!({ "windows": list }));
+            let answer = windows(desktop, ax)
+                .await
+                .map(|list| json!({ "windows": list }));
             audit.outcome(caller.who.clone(), "windows", &answer, json!({}));
             answer
         }
@@ -1852,16 +2104,38 @@ pub async fn run<D: Desktop>(desktop: &D, ax: &Ax, audit: &Audit, caller: &Calle
                 Ok((_, notes)) => {
                     for note in notes {
                         match note {
-                            Note::Read { window, app } => audit.ax_read(caller.who.clone(), window, Some(app)),
-                            Note::Act { entry, action, via, error } => {
-                                note_act(audit, caller, entry.as_ref(), action, *via, error.as_ref())
+                            Note::Read { window, app } => {
+                                audit.ax_read(caller.who.clone(), window, Some(app))
                             }
+                            Note::Act {
+                                entry,
+                                action,
+                                via,
+                                error,
+                            } => note_act(
+                                audit,
+                                caller,
+                                entry.as_ref(),
+                                action,
+                                *via,
+                                error.as_ref(),
+                            ),
                         }
                     }
                 }
                 Err(error) => {
-                    let kind = if batch_acts(body) { "ax-act" } else { "ax-read" };
-                    audit.note(caller.who.clone(), kind, Outcome::of_status(error.status), Some(&error.code_or_status()), json!({}));
+                    let kind = if batch_acts(body) {
+                        "ax-act"
+                    } else {
+                        "ax-read"
+                    };
+                    audit.note(
+                        caller.who.clone(),
+                        kind,
+                        Outcome::of_status(error.status),
+                        Some(&error.code_or_status()),
+                        json!({}),
+                    );
                 }
             }
             answer.map(|(answer, _)| answer)
@@ -1874,7 +2148,14 @@ fn window_app_hint(_window: &str) -> Option<String> {
 }
 
 /// An `ax-act` row: app (process or bundle name), action, role, and how; never a value or name.
-fn note_act(audit: &Audit, caller: &Caller, entry: Option<&RefEntry>, action: &str, via: Option<&str>, error: Option<&ApiError>) {
+fn note_act(
+    audit: &Audit,
+    caller: &Caller,
+    entry: Option<&RefEntry>,
+    action: &str,
+    via: Option<&str>,
+    error: Option<&ApiError>,
+) {
     let mut detail = json!({ "action": action });
     if let Some(via) = via {
         detail["via"] = json!(via);
@@ -1934,7 +2215,9 @@ mod tests {
             Ok(self.windows.clone())
         }
         async fn displays(&self) -> ApiResult<Vec<Value>> {
-            Ok(vec![json!({ "id": "1", "x": 0, "y": 0, "width": 2880, "height": 1800, "scale": 2.0, "primary": true })])
+            Ok(vec![
+                json!({ "id": "1", "x": 0, "y": 0, "width": 2880, "height": 1800, "scale": 2.0, "primary": true }),
+            ])
         }
         async fn cli(&self, argv: Vec<String>, timeout: Duration) -> ApiResult<Value> {
             self.calls.lock().unwrap().push(argv);
@@ -1975,7 +2258,12 @@ mod tests {
     fn caller(owner: &str) -> Caller {
         Caller {
             owner: owner.into(),
-            who: Who { client_id: Some(owner.into()), actor: "agent".into(), via: "public".into(), ..Who::default() },
+            who: Who {
+                client_id: Some(owner.into()),
+                actor: "agent".into(),
+                via: "public".into(),
+                ..Who::default()
+            },
             control: true,
             local: false,
         }
@@ -1983,22 +2271,29 @@ mod tests {
 
     fn tree() -> Value {
         json!({ "app": "Calculator", "complete": true, "ref_count": 3, "snapshot_id": "s1", "window": { "id": "w-42", "title": "Calculator" },
-            "tree": { "role": "window", "name": "Calculator", "children": [
-                { "ref_id": "@s1:e1", "role": "button", "name": "7", "states": [], "available_actions": ["Click"],
-                  "bounds": { "x": 100.0, "y": 50.0, "width": 40.0, "height": 20.0 } },
-                { "ref_id": "@s1:e2", "role": "textfield", "name": "Display", "value": "15", "states": ["focused"],
-                  "available_actions": ["Click", "SetValue", "TypeText"] },
-                { "ref_id": "@s1:e3", "role": "textfield", "name": "Password", "value": "hunter2", "states": ["secure"],
-                  "available_actions": ["SetValue", "TypeText"] },
-            ]}})
+        "tree": { "role": "window", "name": "Calculator", "children": [
+            { "ref_id": "@s1:e1", "role": "button", "name": "7", "states": [], "available_actions": ["Click"],
+              "bounds": { "x": 100.0, "y": 50.0, "width": 40.0, "height": 20.0 } },
+            { "ref_id": "@s1:e2", "role": "textfield", "name": "Display", "value": "15", "states": ["focused"],
+              "available_actions": ["Click", "SetValue", "TypeText"] },
+            { "ref_id": "@s1:e3", "role": "textfield", "name": "Password", "value": "hunter2", "states": ["secure"],
+              "available_actions": ["SetValue", "TypeText"] },
+        ]}})
     }
 
     async fn snapshot_of(fake: &Fake, ax: &Ax, owner: &str) -> Value {
-        snapshot(fake, ax, &caller(owner), &json!({ "window": "m:42" })).await.unwrap().0
+        snapshot(fake, ax, &caller(owner), &json!({ "window": "m:42" }))
+            .await
+            .unwrap()
+            .0
     }
 
     fn block<F: Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 
     #[test]
@@ -2007,24 +2302,62 @@ mod tests {
             let error = CliError::of(&failed(code, delivery));
             let api = map_error(&error, acting, None);
             let body = api.body();
-            (api.status, body["code"].as_str().unwrap().to_string(), body["retry"].as_str().unwrap().to_string(),
-             body.get("delivery").and_then(Value::as_str).map(str::to_string))
+            (
+                api.status,
+                body["code"].as_str().unwrap().to_string(),
+                body["retry"].as_str().unwrap().to_string(),
+                body.get("delivery")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
         };
         assert_eq!(map("STALE_REF", "not_delivered", false).1, "stale-ref");
-        assert_eq!(map("SNAPSHOT_NOT_FOUND", "not_delivered", false).2, "refresh");
+        assert_eq!(
+            map("SNAPSHOT_NOT_FOUND", "not_delivered", false).2,
+            "refresh"
+        );
         assert_eq!(map("WINDOW_NOT_FOUND", "not_delivered", false).0, 404);
-        assert_eq!(map("AMBIGUOUS_TARGET", "not_delivered", false).1, "ambiguous-target");
-        let unresponsive = map_error(&CliError::of(&failed("APP_UNRESPONSIVE", "not_delivered")), false, None).body();
-        assert_eq!((unresponsive["retry"].as_str(), unresponsive["retryAfterMs"].as_u64()), (Some("after"), Some(500)));
+        assert_eq!(
+            map("AMBIGUOUS_TARGET", "not_delivered", false).1,
+            "ambiguous-target"
+        );
+        let unresponsive = map_error(
+            &CliError::of(&failed("APP_UNRESPONSIVE", "not_delivered")),
+            false,
+            None,
+        )
+        .body();
+        assert_eq!(
+            (
+                unresponsive["retry"].as_str(),
+                unresponsive["retryAfterMs"].as_u64()
+            ),
+            (Some("after"), Some(500))
+        );
         assert_eq!(map("TIMEOUT", "not_delivered", false).2, "safe");
         assert_eq!(map("TIMEOUT", "delivery_uncertain", true).2, "no");
-        assert_eq!(map("PERM_DENIED", "not_delivered", false).1, "permission-missing");
+        assert_eq!(
+            map("PERM_DENIED", "not_delivered", false).1,
+            "permission-missing"
+        );
         assert_eq!(map("PLATFORM_NOT_SUPPORTED", "not_delivered", false).0, 501);
-        assert_eq!(map("POLICY_DENIED", "not_delivered", true).1, "needs-pixels");
-        assert_eq!(map("ACTION_NOT_SUPPORTED", "not_delivered", true).1, "needs-pixels");
+        assert_eq!(
+            map("POLICY_DENIED", "not_delivered", true).1,
+            "needs-pixels"
+        );
+        assert_eq!(
+            map("ACTION_NOT_SUPPORTED", "not_delivered", true).1,
+            "needs-pixels"
+        );
         // ACTION_FAILED: its delivery passed through; retry safe only when nothing landed.
-        assert_eq!(map("ACTION_FAILED", "not_delivered", true), (409, "ax-failed".into(), "safe".into(), Some("none".into())));
-        assert_eq!(map("ACTION_FAILED", "delivered_unverified", true), (409, "ax-failed".into(), "no".into(), Some("unknown".into())));
+        assert_eq!(
+            map("ACTION_FAILED", "not_delivered", true),
+            (409, "ax-failed".into(), "safe".into(), Some("none".into()))
+        );
+        assert_eq!(
+            map("ACTION_FAILED", "delivered_unverified", true),
+            (409, "ax-failed".into(), "no".into(), Some("unknown".into()))
+        );
         assert_eq!(map("SOMETHING_NEW", "not_delivered", false).1, "ax-failed");
         // Stricter where they disagree: an "unsafe" retry is never safe.
         let mut unsafe_retry = CliError::of(&failed("ACTION_FAILED", "not_delivered"));
@@ -2044,10 +2377,16 @@ mod tests {
         assert_eq!(children[0]["actions"], json!(["click"]));
         // Points on macOS, native pixels here: the display's scale applies.
         if cfg!(target_os = "macos") {
-            assert_eq!(children[0]["bounds"], json!({ "display": "1", "x": 200, "y": 100, "width": 80, "height": 40 }));
+            assert_eq!(
+                children[0]["bounds"],
+                json!({ "display": "1", "x": 200, "y": 100, "width": 80, "height": 40 })
+            );
         }
         assert_eq!(children[1]["value"], "15");
-        assert_eq!(children[1]["actions"], json!(["click", "set-value", "type"]));
+        assert_eq!(
+            children[1]["actions"],
+            json!(["click", "set-value", "type"])
+        );
         let password = &children[2];
         assert_eq!(password["secret"], true);
         assert!(password.get("value").is_none());
@@ -2071,15 +2410,30 @@ mod tests {
         let ax = Ax::new(None);
         block(snapshot_of(&fake, &ax, "c1"));
         let c1 = caller("c1");
-        let (found, _) = block(find(&fake, &ax, &c1, &json!({ "window": "m:42", "role": "textfield" }))).unwrap();
+        let (found, _) = block(find(
+            &fake,
+            &ax,
+            &c1,
+            &json!({ "window": "m:42", "role": "textfield" }),
+        ))
+        .unwrap();
         let matches = found["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["secret"], true);
         assert!(!found.to_string().contains("hunter2"));
         // get value of a password: null and secret, without asking agent-desktop at all.
         let calls = fake.calls().len();
-        let (got, _) = block(get(&fake, &ax, &c1, &json!({ "ref": "@s1:e3", "property": "value" }))).unwrap();
-        assert_eq!(got, json!({ "ref": "@s1:e3", "property": "value", "value": null, "secret": true }));
+        let (got, _) = block(get(
+            &fake,
+            &ax,
+            &c1,
+            &json!({ "ref": "@s1:e3", "property": "value" }),
+        ))
+        .unwrap();
+        assert_eq!(
+            got,
+            json!({ "ref": "@s1:e3", "property": "value", "value": null, "secret": true })
+        );
         assert_eq!(fake.calls().len(), calls);
     }
 
@@ -2091,15 +2445,26 @@ mod tests {
         let body = json!({ "window": "m:42", "steps": [{ "get": { "ref": "@s1:e3", "property": "value" } }] });
         assert!(!batch_acts(&body));
         let (answer, notes) = block(batch(&fake, &ax, &caller("c1"), &body)).unwrap();
-        assert_eq!(answer["results"][0], json!({ "ok": true, "data": { "ref": "@s1:e3", "property": "value", "value": null, "secret": true } }));
+        assert_eq!(
+            answer["results"][0],
+            json!({ "ok": true, "data": { "ref": "@s1:e3", "property": "value", "value": null, "secret": true } })
+        );
         assert!(matches!(notes[0], Note::Read { .. }));
-        assert!(batch_acts(&json!({ "steps": [{ "find": { "name": "7" }, "then": { "action": "click" } }] })));
+        assert!(batch_acts(
+            &json!({ "steps": [{ "find": { "name": "7" }, "then": { "action": "click" } }] })
+        ));
         // A view-only client can read, never act.
         let mut viewer = caller("c1");
         viewer.control = false;
         std::env::set_var("RTX_LINK_AX", "1");
         assert!(admit(&viewer, Op::Batch, &body).is_ok());
-        assert_eq!(admit(&viewer, Op::Act, &json!({})).unwrap_err().code.as_deref(), Some("view-only"));
+        assert_eq!(
+            admit(&viewer, Op::Act, &json!({}))
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some("view-only")
+        );
     }
 
     #[test]
@@ -2109,13 +2474,19 @@ mod tests {
         block(snapshot_of(&fake, &ax, "client-a"));
         assert!(ax.lookup("client-a", "@s1:e1").is_ok());
         // Another client, and another local caller, get stale-ref for the same ref.
-        assert_eq!(ax.lookup("client-b", "@s1:e1").unwrap_err().code.as_deref(), Some("stale-ref"));
+        assert_eq!(
+            ax.lookup("client-b", "@s1:e1").unwrap_err().code.as_deref(),
+            Some("stale-ref")
+        );
         let local_a = Caller::local(Some(r#"{"id":"w1:t1","name":"Fix invoices"}"#)).unwrap();
         let local_b = Caller::local(Some(r#"{"id":"w1:t2","name":"Other"}"#)).unwrap();
         assert_eq!(local_a.owner, "local:w1:t1");
         assert_eq!(local_a.who.client_id.as_deref(), Some("local:w1:t1"));
         assert_eq!(local_a.who.client_name.as_deref(), Some("Fix invoices"));
-        assert_eq!((local_a.who.actor.as_str(), local_a.who.via.as_str()), ("agent", "local"));
+        assert_eq!(
+            (local_a.who.actor.as_str(), local_a.who.via.as_str()),
+            ("agent", "local")
+        );
         let fake = Fake::new(vec![ok(tree())]);
         block(snapshot(&fake, &ax, &local_a, &json!({ "window": "m:42" }))).unwrap();
         assert!(ax.lookup(&local_a.owner, "@s1:e2").is_ok());
@@ -2137,7 +2508,8 @@ mod tests {
             role: "textfield".into(),
             actions: Some(actions.iter().map(|a| a.to_string()).collect()),
             secret,
-            bounds: bounds.then(|| json!({ "display": "1", "x": 10, "y": 10, "width": 100, "height": 20 })),
+            bounds: bounds
+                .then(|| json!({ "display": "1", "x": 10, "y": 10, "width": 100, "height": 20 })),
             at: Instant::now(),
         }
     }
@@ -2145,8 +2517,19 @@ mod tests {
     #[test]
     fn type_falls_back_to_set_value_then_paste_then_pixels() {
         // 1. type works.
-        let fake = Fake::new(vec![ok(json!({ "disposition": { "delivery": "delivered_verified" } }))]);
-        let acted = block(act_on(&fake, &entry(&["type"], false, false), "@s1:e2", "type", Some("abc"), true, Budget::default())).unwrap();
+        let fake = Fake::new(vec![ok(
+            json!({ "disposition": { "delivery": "delivered_verified" } }),
+        )]);
+        let acted = block(act_on(
+            &fake,
+            &entry(&["type"], false, false),
+            "@s1:e2",
+            "type",
+            Some("abc"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!((acted.via, acted.delivery), ("type", Delivery::Done));
         // 2. refused, nothing delivered: get, set-value(old + text), get to check.
         let fake = Fake::new(vec![
@@ -2155,27 +2538,75 @@ mod tests {
             ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
             ok(json!({ "value": "Hello world" })),
         ]);
-        let acted = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("world"), true, Budget::default())).unwrap();
+        let acted = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("world"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!(acted.via, "set-value");
-        assert_eq!(fake.calls()[2], vec!["set-value", "--", "@s1:e2", "Hello world"]);
+        assert_eq!(
+            fake.calls()[2],
+            vec!["set-value", "--", "@s1:e2", "Hello world"]
+        );
         // 3. not settable: a click at its centre and a paste.
         let fake = Fake::new(vec![failed("POLICY_DENIED", "not_delivered")]);
-        let acted = block(act_on(&fake, &entry(&["type"], false, true), "@s1:e2", "type", Some("world"), true, Budget::default())).unwrap();
+        let acted = block(act_on(
+            &fake,
+            &entry(&["type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("world"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!(acted.via, "paste");
         assert_eq!(*fake.pasted.lock().unwrap(), vec!["world".to_string()]);
         // ...never for an agent on this computer (the person's own pointer), nor without bounds.
         let fake = Fake::new(vec![failed("POLICY_DENIED", "not_delivered")]);
-        let error = block(act_on(&fake, &entry(&["type"], false, true), "@s1:e2", "type", Some("x"), false, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            false,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("needs-pixels"));
         assert!(fake.pasted.lock().unwrap().is_empty());
         let fake = Fake::new(vec![failed("POLICY_DENIED", "not_delivered")]);
-        let error = block(act_on(&fake, &entry(&["type"], false, false), "@s1:e2", "type", Some("x"), true, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["type"], false, false),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("needs-pixels"));
         // With no bounds to click, the suggestion doesn't name any (GNOME Wayland).
         assert_eq!(error.suggestion.as_deref(), Some(NO_BOUNDS));
         // A password is never read back for the set-value path: straight to paste.
         let fake = Fake::new(vec![failed("POLICY_DENIED", "not_delivered")]);
-        let acted = block(act_on(&fake, &entry(&["set-value"], true, true), "@s1:e3", "type", Some("pw"), true, Budget::default())).unwrap();
+        let acted = block(act_on(
+            &fake,
+            &entry(&["set-value"], true, true),
+            "@s1:e3",
+            "type",
+            Some("pw"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!(acted.via, "paste");
         assert_eq!(fake.calls().len(), 1);
     }
@@ -2183,16 +2614,43 @@ mod tests {
     #[test]
     fn type_stops_when_it_may_have_landed() {
         // Typed but unverified (Electron on macOS): stop, no fallback, delivery unknown.
-        let fake = Fake::new(vec![ok(json!({ "disposition": { "delivery": "delivered_unverified" } }))]);
-        let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("abc"), true, Budget::default())).unwrap_err();
+        let fake = Fake::new(vec![ok(
+            json!({ "disposition": { "delivery": "delivered_unverified" } }),
+        )]);
+        let error = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("abc"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         let body = error.body();
-        assert_eq!((body["code"].as_str(), body["delivery"].as_str(), body["retry"].as_str()), (Some("ax-failed"), Some("unknown"), Some("no")));
+        assert_eq!(
+            (
+                body["code"].as_str(),
+                body["delivery"].as_str(),
+                body["retry"].as_str()
+            ),
+            (Some("ax-failed"), Some("unknown"), Some("no"))
+        );
         assert!(body["suggestion"].as_str().unwrap().contains("set-value"));
         assert_eq!(fake.calls().len(), 1);
         assert!(fake.pasted.lock().unwrap().is_empty());
         // A failure that may have landed stops too.
         let fake = Fake::new(vec![failed("ACTION_FAILED", "delivered_unverified")]);
-        let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("abc"), true, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("abc"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(error.delivery, Some(Delivery::Unknown));
         assert_eq!(fake.calls().len(), 1);
         // set-value may have landed half way: stop before pasting.
@@ -2201,7 +2659,16 @@ mod tests {
             ok(json!({ "value": "a" })),
             failed("ACTION_FAILED", "delivery_uncertain"),
         ]);
-        let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("b"), true, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("b"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(error.delivery, Some(Delivery::Unknown));
         assert!(fake.pasted.lock().unwrap().is_empty());
     }
@@ -2218,9 +2685,26 @@ mod tests {
             ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
             ok(json!({ "value": wanted })),
         ]);
-        let acted = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("x"), true, Budget::default())).unwrap();
+        let acted = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!((acted.via, acted.delivery), ("set-value", Delivery::Done));
-        assert_eq!(fake.calls()[2], vec!["set-value".to_string(), "--".into(), "@s1:e2".into(), wanted.clone()]);
+        assert_eq!(
+            fake.calls()[2],
+            vec![
+                "set-value".to_string(),
+                "--".into(),
+                "@s1:e2".into(),
+                wanted.clone()
+            ]
+        );
         assert_eq!(acted.value, Some(json!("a".repeat(4095))));
         // A read-back cut at 4 KB is not what was asked: never reported as done.
         let fake = Fake::new(vec![
@@ -2229,7 +2713,16 @@ mod tests {
             ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
             ok(json!({ "value": truncated(&wanted).0 })),
         ]);
-        let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("x"), true, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(error.delivery, Some(Delivery::Unknown));
         // The text itself carries the result over 4 KB, ending in a multi-byte char.
         let text = format!("{}é", "y".repeat(4094));
@@ -2239,7 +2732,16 @@ mod tests {
             ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
             ok(json!({ "value": format!("z{text}") })),
         ]);
-        let acted = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some(&text), true, Budget::default())).unwrap();
+        let acted = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some(&text),
+            true,
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!(fake.calls()[2][3], format!("z{text}"));
         assert_eq!(acted.value, Some(json!(format!("z{}", "y".repeat(4094)))));
     }
@@ -2249,17 +2751,56 @@ mod tests {
         // At agent-desktop's 64 KiB limit the value may be cut: no set-value; nothing written,
         // so the chain goes on to the paste, or needs-pixels with nothing delivered.
         let long = "a".repeat(WHOLE_TEXT - 1);
-        let fake = Fake::new(vec![failed("ACTION_NOT_SUPPORTED", "not_delivered"), ok(json!({ "value": long }))]);
-        let acted = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("x"), true, Budget::default())).unwrap();
+        let fake = Fake::new(vec![
+            failed("ACTION_NOT_SUPPORTED", "not_delivered"),
+            ok(json!({ "value": long })),
+        ]);
+        let acted = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!(acted.via, "paste");
         assert!(fake.calls().iter().all(|call| call[0] != "set-value"));
-        let fake = Fake::new(vec![failed("ACTION_NOT_SUPPORTED", "not_delivered"), ok(json!({ "value": long }))]);
-        let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("x"), false, Budget::default())).unwrap_err();
-        assert_eq!((error.code.as_deref(), error.delivery), (Some("needs-pixels"), Some(Delivery::None)));
+        let fake = Fake::new(vec![
+            failed("ACTION_NOT_SUPPORTED", "not_delivered"),
+            ok(json!({ "value": long })),
+        ]);
+        let error = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            false,
+            Budget::default(),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            (error.code.as_deref(), error.delivery),
+            (Some("needs-pixels"), Some(Delivery::None))
+        );
         assert!(fake.calls().iter().all(|call| call[0] != "set-value"));
         // A value agent-desktop couldn't read (unknown, so null): the same.
-        let fake = Fake::new(vec![failed("ACTION_NOT_SUPPORTED", "not_delivered"), ok(json!({ "value": null }))]);
-        let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("x"), false, Budget::default())).unwrap_err();
+        let fake = Fake::new(vec![
+            failed("ACTION_NOT_SUPPORTED", "not_delivered"),
+            ok(json!({ "value": null })),
+        ]);
+        let error = block(act_on(
+            &fake,
+            &entry(&["set-value", "type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            false,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("needs-pixels"));
         assert_eq!(fake.calls().len(), 2);
         assert!(appendable(&"a".repeat(4096), "x"));
@@ -2269,13 +2810,19 @@ mod tests {
     #[test]
     fn get_cuts_only_the_answer_at_4_kb() {
         let long = format!("{}€{}", "a".repeat(4095), "b".repeat(1000));
-        let fake = Fake::new(vec![ok(tree()), ok(json!({ "property": "value", "ref": "@s1:e2", "value": long }))]);
+        let fake = Fake::new(vec![
+            ok(tree()),
+            ok(json!({ "property": "value", "ref": "@s1:e2", "value": long })),
+        ]);
         let ax = Ax::new(None);
         block(snapshot_of(&fake, &ax, "c1"));
         let (got, _) = block(get(&fake, &ax, &caller("c1"), &json!({ "ref": "@s1:e2" }))).unwrap();
         assert_eq!(got["value"], json!("a".repeat(4095)));
         assert_eq!(got["truncated"], json!(true));
-        let fake = Fake::new(vec![ok(tree()), ok(json!({ "property": "value", "ref": "@s1:e2", "value": "short" }))]);
+        let fake = Fake::new(vec![
+            ok(tree()),
+            ok(json!({ "property": "value", "ref": "@s1:e2", "value": "short" })),
+        ]);
         let ax = Ax::new(None);
         block(snapshot_of(&fake, &ax, "c1"));
         let (got, _) = block(get(&fake, &ax, &caller("c1"), &json!({ "ref": "@s1:e2" }))).unwrap();
@@ -2286,14 +2833,32 @@ mod tests {
     #[test]
     fn an_action_the_element_lacks_needs_pixels() {
         let fake = Fake::new(vec![]);
-        let error = block(act_on(&fake, &entry(&["click"], false, true), "@s1:e1", "toggle", None, true, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["click"], false, true),
+            "@s1:e1",
+            "toggle",
+            None,
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         let body = error_json(&error);
         assert_eq!(body["code"], "needs-pixels");
         assert_eq!(body["display"], "1");
         assert_eq!(body["bounds"]["width"], 100);
         assert!(fake.calls().is_empty());
         // Never anything outside the allow-list.
-        assert!(block(act_on(&fake, &entry(&["click"], false, true), "@s1:e1", "press", None, true, Budget::default())).is_err());
+        assert!(block(act_on(
+            &fake,
+            &entry(&["click"], false, true),
+            "@s1:e1",
+            "press",
+            None,
+            true,
+            Budget::default()
+        ))
+        .is_err());
     }
 
     #[test]
@@ -2302,21 +2867,38 @@ mod tests {
         struct Locked;
         impl Desktop for Locked {
             async fn windows(&self) -> ApiResult<Value> {
-                Err(ApiError::coded(423, "screen-locked", "The screen is locked"))
+                Err(ApiError::coded(
+                    423,
+                    "screen-locked",
+                    "The screen is locked",
+                ))
             }
             async fn displays(&self) -> ApiResult<Vec<Value>> {
                 Ok(Vec::new())
             }
             async fn cli(&self, _: Vec<String>, _: Duration) -> ApiResult<Value> {
-                Err(ApiError::coded(423, "screen-locked", "The screen is locked"))
+                Err(ApiError::coded(
+                    423,
+                    "screen-locked",
+                    "The screen is locked",
+                ))
             }
             async fn paste_at(&self, _: &Value, _: &str) -> ApiResult<()> {
                 Ok(())
             }
         }
         let ax = Ax::new(None);
-        let error = block(snapshot(&Locked, &ax, &caller("c1"), &json!({ "window": "m:42" }))).unwrap_err();
-        assert_eq!((error.status, error.code.as_deref()), (423, Some("screen-locked")));
+        let error = block(snapshot(
+            &Locked,
+            &ax,
+            &caller("c1"),
+            &json!({ "window": "m:42" }),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_deref()),
+            (423, Some("screen-locked"))
+        );
         assert_eq!(error.body()["retry"], "after");
         let error = block(apps(&Locked, &ax)).unwrap_err();
         assert_eq!(error.code.as_deref(), Some("screen-locked"));
@@ -2328,12 +2910,37 @@ mod tests {
         let fake = Fake::new(vec![]);
         let target = block(target(&fake, &ax, "m:42", Budget::default())).unwrap();
         assert_eq!(target.cli_window, "w-42");
-        assert_eq!(block(super::target(&fake, &ax, "w:2a", Budget::default())).unwrap_err().code.as_deref(), Some("window-not-found"));
-        assert_eq!(block(super::target(&fake, &ax, "m:1", Budget::default())).unwrap_err().code.as_deref(), Some("window-not-found"));
-        assert_eq!(block(super::target(&fake, &ax, "nope", Budget::default())).unwrap_err().status, 400);
+        assert_eq!(
+            block(super::target(&fake, &ax, "w:2a", Budget::default()))
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some("window-not-found")
+        );
+        assert_eq!(
+            block(super::target(&fake, &ax, "m:1", Budget::default()))
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some("window-not-found")
+        );
+        assert_eq!(
+            block(super::target(&fake, &ax, "nope", Budget::default()))
+                .unwrap_err()
+                .status,
+            400
+        );
         // An empty tree is no-tree, with a reason.
-        let fake = Fake::new(vec![ok(json!({ "complete": true, "snapshot_id": "s9", "tree": { "role": "window" } }))]);
-        let error = block(snapshot(&fake, &ax, &caller("c1"), &json!({ "window": "m:42" }))).unwrap_err();
+        let fake = Fake::new(vec![ok(
+            json!({ "complete": true, "snapshot_id": "s9", "tree": { "role": "window" } }),
+        )]);
+        let error = block(snapshot(
+            &fake,
+            &ax,
+            &caller("c1"),
+            &json!({ "window": "m:42" }),
+        ))
+        .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("no-tree"));
         assert!(error.details.unwrap()["reason"].is_string());
         // Depth: 1–60 asked, at most agent-desktop's 50 sent.
@@ -2348,18 +2955,49 @@ mod tests {
         let audit = Audit::start(store);
         let ax = Ax::new(None);
         std::env::set_var("RTX_LINK_AX", "1");
-        let fake = Fake::new(vec![ok(tree()), ok(json!({ "disposition": { "delivery": "delivered_verified" }, "post_state": { "value": "hunter2" } }))]);
+        let fake = Fake::new(vec![
+            ok(tree()),
+            ok(
+                json!({ "disposition": { "delivery": "delivered_verified" }, "post_state": { "value": "hunter2" } }),
+            ),
+        ]);
         let c1 = caller("c1");
-        block(run(&fake, &ax, &audit, &c1, Op::Snapshot, &json!({ "window": "m:42" }))).unwrap();
-        block(run(&fake, &ax, &audit, &c1, Op::Act, &json!({ "ref": "@s1:e3", "action": "set-value", "value": "hunter2" }))).unwrap();
+        block(run(
+            &fake,
+            &ax,
+            &audit,
+            &c1,
+            Op::Snapshot,
+            &json!({ "window": "m:42" }),
+        ))
+        .unwrap();
+        block(run(
+            &fake,
+            &ax,
+            &audit,
+            &c1,
+            Op::Act,
+            &json!({ "ref": "@s1:e3", "action": "set-value", "value": "hunter2" }),
+        ))
+        .unwrap();
         audit.flush_reads(true);
         audit.flush();
-        let page = audit.page(&crate::audit::Query { limit: 200, ..Default::default() }).unwrap();
+        let page = audit
+            .page(&crate::audit::Query {
+                limit: 200,
+                ..Default::default()
+            })
+            .unwrap();
         let text = page.to_string();
         for secret in ["hunter2", "Password", "Calculator\"", "Display"] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
-        let kinds: Vec<&str> = page["entries"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        let kinds: Vec<&str> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
         assert!(kinds.contains(&"ax-act") && kinds.contains(&"ax-read"));
     }
 
@@ -2374,7 +3012,11 @@ mod tests {
         (text("code"), text("retry"), text("delivery"))
     }
 
-    fn strs(code: &str, retry: &str, delivery: &str) -> (Option<String>, Option<String>, Option<String>) {
+    fn strs(
+        code: &str,
+        retry: &str,
+        delivery: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         (Some(code.into()), Some(retry.into()), Some(delivery.into()))
     }
 
@@ -2383,28 +3025,69 @@ mod tests {
         // rtx-control killed the CLI at its deadline, and rtx-linkd's own wait ran out (no code).
         for late in [runner(504, Some("timeout")), runner(504, None)] {
             let fake = Fake::new(vec![late.clone()]);
-            let error = block(act_on(&fake, &entry(&["click"], false, true), "@s1:e1", "click", None, true, Budget::default())).unwrap_err();
+            let error = block(act_on(
+                &fake,
+                &entry(&["click"], false, true),
+                "@s1:e1",
+                "click",
+                None,
+                true,
+                Budget::default(),
+            ))
+            .unwrap_err();
             assert_eq!(fields(&error), strs("timeout", "no", "unknown"));
             // type too: never a second attempt after a timeout.
             let fake = Fake::new(vec![late.clone()]);
-            let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("abc"), true, Budget::default())).unwrap_err();
+            let error = block(act_on(
+                &fake,
+                &entry(&["set-value", "type"], false, true),
+                "@s1:e2",
+                "type",
+                Some("abc"),
+                true,
+                Budget::default(),
+            ))
+            .unwrap_err();
             assert_eq!(fields(&error), strs("timeout", "no", "unknown"));
             assert_eq!(fake.calls().len(), 1);
             assert!(fake.pasted.lock().unwrap().is_empty());
             // The set-value step of the chain as well.
-            let fake = Fake::new(vec![failed("ACTION_NOT_SUPPORTED", "not_delivered"), ok(json!({ "value": "a" })), late.clone()]);
-            let error = block(act_on(&fake, &entry(&["set-value", "type"], false, true), "@s1:e2", "type", Some("b"), true, Budget::default())).unwrap_err();
+            let fake = Fake::new(vec![
+                failed("ACTION_NOT_SUPPORTED", "not_delivered"),
+                ok(json!({ "value": "a" })),
+                late.clone(),
+            ]);
+            let error = block(act_on(
+                &fake,
+                &entry(&["set-value", "type"], false, true),
+                "@s1:e2",
+                "type",
+                Some("b"),
+                true,
+                Budget::default(),
+            ))
+            .unwrap_err();
             assert_eq!(fields(&error), strs("timeout", "no", "unknown"));
             assert!(fake.pasted.lock().unwrap().is_empty());
         }
         // agent-desktop's own TIMEOUT on an action: unknown, even when it says not delivered.
-        let api = map_error(&CliError::of(&failed("TIMEOUT", "not_delivered")), true, None);
+        let api = map_error(
+            &CliError::of(&failed("TIMEOUT", "not_delivered")),
+            true,
+            None,
+        );
         assert_eq!(fields(&api), strs("timeout", "no", "unknown"));
         // A read that times out stays safe to repeat.
         let fake = Fake::new(vec![ok(tree()), runner(504, Some("timeout"))]);
         let ax = Ax::new(None);
         block(snapshot_of(&fake, &ax, "c1"));
-        let error = block(get(&fake, &ax, &caller("c1"), &json!({ "ref": "@s1:e2", "property": "value" }))).unwrap_err();
+        let error = block(get(
+            &fake,
+            &ax,
+            &caller("c1"),
+            &json!({ "ref": "@s1:e2", "property": "value" }),
+        ))
+        .unwrap_err();
         assert_eq!(fields(&error), strs("timeout", "safe", "none"));
     }
 
@@ -2415,21 +3098,54 @@ mod tests {
         let ax = Ax::new(None);
         let fake = Fake::new(vec![ok(tree()), crashed()]);
         block(snapshot_of(&fake, &ax, "c1"));
-        let error = block(get(&fake, &ax, &caller("c1"), &json!({ "ref": "@s1:e2", "property": "value" }))).unwrap_err();
+        let error = block(get(
+            &fake,
+            &ax,
+            &caller("c1"),
+            &json!({ "ref": "@s1:e2", "property": "value" }),
+        ))
+        .unwrap_err();
         assert_eq!(error.status, 503);
         let body = error.body();
-        assert_eq!((body["code"].as_str(), body["retry"].as_str()), (Some("unavailable"), Some("after")));
+        assert_eq!(
+            (body["code"].as_str(), body["retry"].as_str()),
+            (Some("unavailable"), Some("after"))
+        );
         assert_eq!(body["retryAfterMs"], 2000);
         let fake = Fake::new(vec![crashed()]);
-        let error = block(snapshot(&fake, &ax, &caller("c1"), &json!({ "window": "m:42" }))).unwrap_err();
+        let error = block(snapshot(
+            &fake,
+            &ax,
+            &caller("c1"),
+            &json!({ "window": "m:42" }),
+        ))
+        .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("unavailable"));
         // An action may have happened before it crashed.
         let fake = Fake::new(vec![crashed()]);
-        let error = block(act_on(&fake, &entry(&["click"], false, true), "@s1:e1", "click", None, true, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["click"], false, true),
+            "@s1:e1",
+            "click",
+            None,
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(error.status, 409);
         assert_eq!(fields(&error), strs("ax-failed", "no", "unknown"));
         let fake = Fake::new(vec![crashed()]);
-        let error = block(act_on(&fake, &entry(&["type"], false, true), "@s1:e2", "type", Some("x"), true, Budget::default())).unwrap_err();
+        let error = block(act_on(
+            &fake,
+            &entry(&["type"], false, true),
+            "@s1:e2",
+            "type",
+            Some("x"),
+            true,
+            Budget::default(),
+        ))
+        .unwrap_err();
         assert_eq!(fields(&error), strs("ax-failed", "no", "unknown"));
         assert!(fake.pasted.lock().unwrap().is_empty());
     }
@@ -2445,14 +3161,26 @@ mod tests {
             json!({ "role": "textfield", "subrole": "AXSecureTextField", "value": "hunter2" }),
         ] {
             assert!(is_secret(&raw), "{raw}");
-            let mut walk = Walk { owner: "c1", window: "m:42", cli_window: "w-42", app: "a", displays: &[], refs: Vec::new(), nodes: 0 };
+            let mut walk = Walk {
+                owner: "c1",
+                window: "m:42",
+                cli_window: "w-42",
+                app: "a",
+                displays: &[],
+                refs: Vec::new(),
+                nodes: 0,
+            };
             let node = walk.node(&raw, false);
             assert_eq!(node["secret"], true);
             assert!(!node.to_string().contains("hunter2"), "{node}");
         }
         // Never a guess from the name, and an unmarked field keeps its value.
-        assert!(!is_secret(&json!({ "role": "textfield", "name": "Password", "value": "x" })));
-        assert!(!is_secret(&json!({ "role": "textfield", "states": ["focused"] })));
+        assert!(!is_secret(
+            &json!({ "role": "textfield", "name": "Password", "value": "x" })
+        ));
+        assert!(!is_secret(
+            &json!({ "role": "textfield", "states": ["focused"] })
+        ));
         // T30 (GTK 4.22, agent-desktop 1.0.2): Gtk.PasswordEntry, an InputPurpose.PASSWORD entry
         // and Adw.PasswordEntryRow are `secure`; an Entry with visibility off shows only bullets.
         let found = json!({ "matches": [
@@ -2461,24 +3189,47 @@ mod tests {
             { "interactive": true, "ref_id": "@s3:e3", "role": "textfield", "states": ["secure", "haspopup"], "value": null },
             { "interactive": true, "name": "AdwRow", "ref_id": "@s3:e4", "role": "textfield", "states": ["secure"], "value": null },
         ]});
-        let marked: Vec<bool> = found["matches"].as_array().unwrap().iter().map(is_secret).collect();
+        let marked: Vec<bool> = found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(is_secret)
+            .collect();
         assert_eq!(marked, vec![true, false, true, true]);
         // What an action reads back is hidden when the state after it says secure.
         let answer = json!({ "post_state": { "value": "hunter2", "states": ["secure"] } });
-        assert_eq!(read_back(&answer, &entry(&["set-value"], false, false)), None);
+        assert_eq!(
+            read_back(&answer, &entry(&["set-value"], false, false)),
+            None
+        );
         let answer = json!({ "post_state": { "value": "hello" } });
-        assert_eq!(read_back(&answer, &entry(&["set-value"], false, false)), Some(json!("hello")));
+        assert_eq!(
+            read_back(&answer, &entry(&["set-value"], false, false)),
+            Some(json!("hello"))
+        );
     }
 
     #[test]
     fn get_name_reads_the_name_never_the_value() {
-        let fake = Fake::new(vec![ok(tree()), ok(json!({ "property": "title", "ref": "@s1:e2", "value": "Display" }))]);
+        let fake = Fake::new(vec![
+            ok(tree()),
+            ok(json!({ "property": "title", "ref": "@s1:e2", "value": "Display" })),
+        ]);
         let ax = Ax::new(None);
         block(snapshot_of(&fake, &ax, "c1"));
-        let (got, _) = block(get(&fake, &ax, &caller("c1"), &json!({ "ref": "@s1:e2", "property": "name" }))).unwrap();
+        let (got, _) = block(get(
+            &fake,
+            &ax,
+            &caller("c1"),
+            &json!({ "ref": "@s1:e2", "property": "name" }),
+        ))
+        .unwrap();
         assert_eq!(got["value"], "Display");
         // agent-desktop's `text` is a field's value; `title` is the name.
-        assert_eq!(fake.calls()[1], vec!["get", "--property=title", "--", "@s1:e2"]);
+        assert_eq!(
+            fake.calls()[1],
+            vec!["get", "--property=title", "--", "@s1:e2"]
+        );
     }
 
     #[test]
@@ -2511,25 +3262,50 @@ mod tests {
         // find gives a ref without bounds or actions (agent-desktop 1.0.2); the element refuses
         // the toggle, and Link reads its bounds for the pixel fallback.
         let fake = Fake::new(vec![
-            ok(json!({ "matches": [{ "interactive": true, "ref_id": "@s2:e5", "role": "button", "name": "Bold", "states": [] }] })),
+            ok(
+                json!({ "matches": [{ "interactive": true, "ref_id": "@s2:e5", "role": "button", "name": "Bold", "states": [] }] }),
+            ),
             failed("ACTION_NOT_SUPPORTED", "not_delivered"),
-            ok(json!({ "property": "bounds", "ref": "@s2:e5", "value": { "x": 100.0, "y": 50.0, "width": 40.0, "height": 20.0 } })),
+            ok(
+                json!({ "property": "bounds", "ref": "@s2:e5", "value": { "x": 100.0, "y": 50.0, "width": 40.0, "height": 20.0 } }),
+            ),
         ]);
         let ax = Ax::new(None);
         let c1 = caller("c1");
-        let (found, _) = block(find(&fake, &ax, &c1, &json!({ "window": "m:42", "name": "Bold" }))).unwrap();
+        let (found, _) = block(find(
+            &fake,
+            &ax,
+            &c1,
+            &json!({ "window": "m:42", "name": "Bold" }),
+        ))
+        .unwrap();
         assert!(found["matches"][0].get("bounds").is_none());
-        let error = block(act(&fake, &ax, &c1, &json!({ "ref": "@s2:e5", "action": "toggle" }))).unwrap_err();
+        let error = block(act(
+            &fake,
+            &ax,
+            &c1,
+            &json!({ "ref": "@s2:e5", "action": "toggle" }),
+        ))
+        .unwrap_err();
         let body = error_json(&error);
         assert_eq!(body["code"], "needs-pixels");
         assert_eq!(body["display"], "1");
         assert!(body["bounds"]["width"].as_i64().unwrap() > 0);
-        assert_eq!(fake.calls()[2], vec!["get", "--property=bounds", "--", "@s2:e5"]);
+        assert_eq!(
+            fake.calls()[2],
+            vec!["get", "--property=bounds", "--", "@s2:e5"]
+        );
         // A match that carries bounds has them placed on a display.
         let fake = Fake::new(vec![ok(json!({ "matches": [
             { "interactive": true, "ref_id": "@s4:e1", "role": "button", "name": "OK", "states": [],
               "bounds": { "x": 10.0, "y": 10.0, "width": 30.0, "height": 10.0 } }] }))]);
-        let (found, _) = block(find(&fake, &ax, &c1, &json!({ "window": "m:42", "name": "OK" }))).unwrap();
+        let (found, _) = block(find(
+            &fake,
+            &ax,
+            &c1,
+            &json!({ "window": "m:42", "name": "OK" }),
+        ))
+        .unwrap();
         assert_eq!(found["matches"][0]["bounds"]["display"], "1");
     }
 
@@ -2537,7 +3313,13 @@ mod tests {
     fn a_windows_window_goes_to_agent_desktop_in_decimal() {
         // Link's `w:` id is the HWND in hex; agent-desktop 1.0.2 writes and parses `w-<decimal>`.
         let ax = Ax::new(None);
-        let target = block(target(&Fake::new(vec![]), &ax, "w:2a0c46", Budget::default())).unwrap();
+        let target = block(target(
+            &Fake::new(vec![]),
+            &ax,
+            "w:2a0c46",
+            Budget::default(),
+        ))
+        .unwrap();
         assert_eq!(target.cli_window, "w-2755654");
     }
 
@@ -2561,8 +3343,14 @@ mod tests {
         assert_eq!(answer["results"][0]["data"]["ref"], "@f2:e1");
         assert_eq!(answer["results"][0]["data"]["role"], "button");
         let again = &fake.calls()[1];
-        assert!(again.contains(&"--exact".to_string()) && again.contains(&"--limit=2".to_string()), "{again:?}");
-        assert!(again.contains(&"--role=button".to_string()), "the query's other constraints stay: {again:?}");
+        assert!(
+            again.contains(&"--exact".to_string()) && again.contains(&"--limit=2".to_string()),
+            "{again:?}"
+        );
+        assert!(
+            again.contains(&"--role=button".to_string()),
+            "the query's other constraints stay: {again:?}"
+        );
         assert_eq!(fake.calls()[2], vec!["click", "--", "@f2:e1"]);
         // Another exact Clear past the first search's six: the --exact search finds two, so it
         // stays ambiguous and nothing acts.
@@ -2570,9 +3358,15 @@ mod tests {
             button("@f3:e1", "Clear"), button("@f3:e2", "Clear entry"), button("@f3:e3", "Clear history"),
             button("@f3:e4", "Clear all memory"), button("@f3:e5", "Clear selection"), button("@f3:e6", "Clear formatting"),
         ]}));
-        let fake = Fake::new(vec![six, ok(json!({ "matches": [button("@f4:e1", "Clear"), button("@f4:e2", "Clear")] }))]);
+        let fake = Fake::new(vec![
+            six,
+            ok(json!({ "matches": [button("@f4:e1", "Clear"), button("@f4:e2", "Clear")] })),
+        ]);
         let (answer, _) = block(batch(&fake, &ax, &c1, &body)).unwrap();
-        assert_eq!(answer["results"][0]["error"]["code"], "ambiguous-target", "{answer}");
+        assert_eq!(
+            answer["results"][0]["error"]["code"], "ambiguous-target",
+            "{answer}"
+        );
         assert_eq!(fake.calls().len(), 2, "no act: {:?}", fake.calls());
         assert!(fake.calls().iter().all(|call| call[0] == "find"));
         // No exact one: ambiguous at once, without a second search.
@@ -2583,22 +3377,43 @@ mod tests {
         assert_eq!(fake.calls().len(), 1);
         // `exact: true` goes to agent-desktop as --exact.
         let fake = Fake::new(vec![ok(json!({ "matches": [] }))]);
-        block(find(&fake, &ax, &c1, &json!({ "window": "m:42", "name": "Clear", "exact": true }))).unwrap();
-        assert!(fake.calls()[0].contains(&"--exact".to_string()), "{:?}", fake.calls());
+        block(find(
+            &fake,
+            &ax,
+            &c1,
+            &json!({ "window": "m:42", "name": "Clear", "exact": true }),
+        ))
+        .unwrap();
+        assert!(
+            fake.calls()[0].contains(&"--exact".to_string()),
+            "{:?}",
+            fake.calls()
+        );
     }
 
     #[test]
     fn an_act_answer_names_the_role_never_the_name() {
         let ax = Ax::new(None);
         let c1 = caller("c1");
-        let fake = Fake::new(vec![ok(tree()), ok(json!({ "disposition": { "delivery": "delivered_verified" } }))]);
+        let fake = Fake::new(vec![
+            ok(tree()),
+            ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
+        ]);
         block(snapshot_of(&fake, &ax, "c1"));
-        let (answer, _, _) = block(act(&fake, &ax, &c1, &json!({ "ref": "@s1:e1", "action": "click" }))).unwrap();
+        let (answer, _, _) = block(act(
+            &fake,
+            &ax,
+            &c1,
+            &json!({ "ref": "@s1:e1", "action": "click" }),
+        ))
+        .unwrap();
         assert_eq!(answer["role"], "button");
         assert!(answer.get("name").is_none());
         // A mixed batch: each acting step says its own role.
         let fake = Fake::new(vec![
-            ok(json!({ "matches": [{ "interactive": true, "ref_id": "@f5:e1", "role": "button", "name": "7", "states": [] }] })),
+            ok(
+                json!({ "matches": [{ "interactive": true, "ref_id": "@f5:e1", "role": "button", "name": "7", "states": [] }] }),
+            ),
             ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
             ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
         ]);
@@ -2608,7 +3423,10 @@ mod tests {
         ]});
         let (answer, _) = block(batch(&fake, &ax, &c1, &body)).unwrap();
         assert_eq!(answer["results"][0]["data"]["role"], "button", "{answer}");
-        assert_eq!(answer["results"][1]["data"]["role"], "textfield", "{answer}");
+        assert_eq!(
+            answer["results"][1]["data"]["role"], "textfield",
+            "{answer}"
+        );
     }
 
     #[test]
@@ -2619,9 +3437,18 @@ mod tests {
             { "interactive": true, "ref_id": "@f2:e2", "role": "textfield", "name": "To", "states": [] },
             { "interactive": false, "ref_id": "@f2:e3", "role": "statictext", "name": "7", "states": [] },
         ]}))]);
-        let (found, _) = block(find(&fake, &ax, &caller("c1"), &json!({ "window": "m:42", "name": "7" }))).unwrap();
+        let (found, _) = block(find(
+            &fake,
+            &ax,
+            &caller("c1"),
+            &json!({ "window": "m:42", "name": "7" }),
+        ))
+        .unwrap();
         assert_eq!(found["matches"][0]["actions"], json!(["click"]));
-        assert_eq!(found["matches"][1]["actions"], json!(["click", "set-value", "type"]));
+        assert_eq!(
+            found["matches"][1]["actions"],
+            json!(["click", "set-value", "type"])
+        );
         assert_eq!(found["matches"][2]["actions"], json!([]));
         // Its ref still allows any action: what agent-desktop allows wasn't said.
         assert!(ax.lookup("c1", "@f2:e2").unwrap().actions.is_none());
@@ -2649,12 +3476,27 @@ mod tests {
             { "act": { "ref": "@s1:e1", "action": "click" } },
         ]});
         // 3 s left: the get's 8 s are capped to them.
-        let fake = Fake::new(vec![ok(json!({ "value": "15" })), ok(json!({ "disposition": { "delivery": "delivered_verified" } }))]);
-        let (answer, _) = block(batch_until(&fake, &ax, &c1, &body, Instant::now() + Duration::from_secs(3))).unwrap();
+        let fake = Fake::new(vec![
+            ok(json!({ "value": "15" })),
+            ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
+        ]);
+        let (answer, _) = block(batch_until(
+            &fake,
+            &ax,
+            &c1,
+            &body,
+            Instant::now() + Duration::from_secs(3),
+        ))
+        .unwrap();
         assert_eq!(answer["results"][0]["ok"], true);
         let timeouts = fake.timeouts.lock().unwrap().clone();
         assert_eq!(timeouts.len(), 2);
-        assert!(timeouts.iter().all(|t| *t <= Duration::from_secs(3) && *t > Duration::from_secs(2)), "{timeouts:?}");
+        assert!(
+            timeouts
+                .iter()
+                .all(|t| *t <= Duration::from_secs(3) && *t > Duration::from_secs(2)),
+            "{timeouts:?}"
+        );
         // Nothing left: the step isn't run, and says so.
         let fake = Fake::new(vec![]);
         let (answer, notes) = block(batch_until(&fake, &ax, &c1, &body, Instant::now())).unwrap();
@@ -2663,7 +3505,12 @@ mod tests {
         assert_eq!(answer["results"][0]["error"]["delivery"], "none");
         assert!(fake.calls().is_empty() && notes.is_empty());
         // A step's own deadline is what is left, not its full 8 s.
-        assert_eq!(Budget::until(Instant::now() + Duration::from_millis(500)).cap(ACT_TIMEOUT).map(|t| t <= Duration::from_millis(500)), Some(true));
+        assert_eq!(
+            Budget::until(Instant::now() + Duration::from_millis(500))
+                .cap(ACT_TIMEOUT)
+                .map(|t| t <= Duration::from_millis(500)),
+            Some(true)
+        );
         assert_eq!(Budget::until(Instant::now()).cap(ACT_TIMEOUT), None);
         assert_eq!(Budget::default().cap(ACT_TIMEOUT), Some(ACT_TIMEOUT));
     }
@@ -2681,17 +3528,60 @@ mod tests {
             ok(json!({ "disposition": { "delivery": "delivered_verified" } })),
         ]);
         let c1 = caller("c1");
-        block(run(&fake, &ax, &audit, &c1, Op::Snapshot, &json!({ "window": "m:42" }))).unwrap();
+        block(run(
+            &fake,
+            &ax,
+            &audit,
+            &c1,
+            Op::Snapshot,
+            &json!({ "window": "m:42" }),
+        ))
+        .unwrap();
         // A failed click: no `via`. A set-value that worked: `via: set-value`.
-        assert!(block(run(&fake, &ax, &audit, &c1, Op::Act, &json!({ "ref": "@s1:e1", "action": "click" }))).is_err());
-        block(run(&fake, &ax, &audit, &c1, Op::Act, &json!({ "ref": "@s1:e2", "action": "set-value", "value": "1" }))).unwrap();
+        assert!(block(run(
+            &fake,
+            &ax,
+            &audit,
+            &c1,
+            Op::Act,
+            &json!({ "ref": "@s1:e1", "action": "click" })
+        ))
+        .is_err());
+        block(run(
+            &fake,
+            &ax,
+            &audit,
+            &c1,
+            Op::Act,
+            &json!({ "ref": "@s1:e2", "action": "set-value", "value": "1" }),
+        ))
+        .unwrap();
         audit.flush();
-        let page = audit.page(&crate::audit::Query { limit: 200, ..Default::default() }).unwrap();
-        let acts: Vec<&Value> = page["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "ax-act").collect();
+        let page = audit
+            .page(&crate::audit::Query {
+                limit: 200,
+                ..Default::default()
+            })
+            .unwrap();
+        let acts: Vec<&Value> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "ax-act")
+            .collect();
         assert_eq!(acts.len(), 2, "{page}");
-        let failed_click = acts.iter().find(|e| e["detail"]["action"] == "click").unwrap();
-        assert!(failed_click["detail"].get("via").is_none(), "{failed_click}");
-        let set = acts.iter().find(|e| e["detail"]["action"] == "set-value").unwrap();
+        let failed_click = acts
+            .iter()
+            .find(|e| e["detail"]["action"] == "click")
+            .unwrap();
+        assert!(
+            failed_click["detail"].get("via").is_none(),
+            "{failed_click}"
+        );
+        let set = acts
+            .iter()
+            .find(|e| e["detail"]["action"] == "set-value")
+            .unwrap();
         assert_eq!(set["detail"]["via"], "set-value");
     }
 }

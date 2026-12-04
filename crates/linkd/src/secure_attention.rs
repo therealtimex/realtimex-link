@@ -17,8 +17,7 @@ pub fn send() {
     }
     // SAFETY: SendSAS's documented signature: VOID WINAPI SendSAS(BOOL AsUser).
     if let Some(send_sas) = unsafe { GetProcAddress(module, c"SendSAS".as_ptr().cast()) } {
-        let send_sas: unsafe extern "system" fn(i32) =
-            unsafe { std::mem::transmute(send_sas) };
+        let send_sas: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(send_sas) };
         // FALSE: as the service, not as the signed-in user.
         unsafe { send_sas(0) };
     }

@@ -180,8 +180,12 @@ impl X11Input {
     /// The pointer to (x, y) in root-window pixels, kept on `display`'s monitor.
     pub fn move_to(&mut self, display: &crate::displays::Display, x: f64, y: f64) -> Result<()> {
         let rect = display.rect;
-        let x = x.round().clamp(rect.x, (rect.x + rect.width - 1.0).max(rect.x)) as i16;
-        let y = y.round().clamp(rect.y, (rect.y + rect.height - 1.0).max(rect.y)) as i16;
+        let x = x
+            .round()
+            .clamp(rect.x, (rect.x + rect.width - 1.0).max(rect.x)) as i16;
+        let y = y
+            .round()
+            .clamp(rect.y, (rect.y + rect.height - 1.0).max(rect.y)) as i16;
         self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y)?;
         self.conn.flush()?;
         Ok(())

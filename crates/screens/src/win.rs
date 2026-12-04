@@ -17,15 +17,15 @@ use windows::core::BOOL;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-};
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
     DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
@@ -305,10 +305,16 @@ fn monitor_area(display: Option<&str>) -> Result<Area> {
         None => match monitors.into_iter().find(|m| m.info.primary) {
             Some(primary) => primary,
             None => {
-                let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+                let (w, h) =
+                    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
                 return Ok(Area {
                     device: String::new(),
-                    rect: RECT { left: 0, top: 0, right: w, bottom: h },
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    },
                 });
             }
         },
@@ -324,7 +330,10 @@ fn monitor_area(display: Option<&str>) -> Result<Area> {
 fn with_display<T>(area: Area, use_it: impl FnOnce(&Bgra) -> Result<T>) -> Result<T> {
     init();
     let (x, y) = (area.rect.left, area.rect.top);
-    let (w, h) = (area.rect.right - area.rect.left, area.rect.bottom - area.rect.top);
+    let (w, h) = (
+        area.rect.right - area.rect.left,
+        area.rect.bottom - area.rect.top,
+    );
     if w <= 0 || h <= 0 {
         bail!("no display size");
     }
@@ -407,20 +416,27 @@ fn monitors() -> Vec<Monitor> {
         .filter_map(|handle| {
             let mut info = MONITORINFOEXW::default();
             info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if !unsafe { GetMonitorInfoW(handle, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }
-                .as_bool()
+            if !unsafe {
+                GetMonitorInfoW(handle, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO)
+            }
+            .as_bool()
             {
                 return None;
             }
             let device = wide_text(&info.szDevice);
             let rect = info.monitorInfo.rcMonitor;
             let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-            if unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_err() {
+            if unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                .is_err()
+            {
                 dpi_x = 96;
             }
             Some(Monitor {
                 info: DisplayInfo {
-                    name: names.get(&device.to_ascii_uppercase()).cloned().unwrap_or_default(),
+                    name: names
+                        .get(&device.to_ascii_uppercase())
+                        .cloned()
+                        .unwrap_or_default(),
                     id: device,
                     primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
                     x: rect.left,
@@ -454,7 +470,9 @@ fn friendly_names() -> std::collections::HashMap<String, String> {
     let mut names = std::collections::HashMap::new();
     unsafe {
         let (mut path_count, mut mode_count) = (0u32, 0u32);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).is_err() {
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            .is_err()
+        {
             return names;
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];

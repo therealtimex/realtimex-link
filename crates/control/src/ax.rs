@@ -68,34 +68,140 @@ const READ: Duration = Duration::from_secs(8);
 const ACT: Duration = Duration::from_secs(8);
 
 const ALLOWED: &[Allowed] = &[
-    Allowed { name: "version", flags: &[], values: 0, reference: false, cap: LIST },
-    Allowed { name: "status", flags: &[], values: 0, reference: false, cap: LIST },
-    Allowed { name: "list-apps", flags: &["timeout-ms"], values: 0, reference: false, cap: LIST },
-    Allowed { name: "list-windows", flags: &["app", "timeout-ms"], values: 0, reference: false, cap: LIST },
+    Allowed {
+        name: "version",
+        flags: &[],
+        values: 0,
+        reference: false,
+        cap: LIST,
+    },
+    Allowed {
+        name: "status",
+        flags: &[],
+        values: 0,
+        reference: false,
+        cap: LIST,
+    },
+    Allowed {
+        name: "list-apps",
+        flags: &["timeout-ms"],
+        values: 0,
+        reference: false,
+        cap: LIST,
+    },
+    Allowed {
+        name: "list-windows",
+        flags: &["app", "timeout-ms"],
+        values: 0,
+        reference: false,
+        cap: LIST,
+    },
     Allowed {
         name: "snapshot",
-        flags: &["window-id", "app", "root", "max-depth", "interactive-only", "include-bounds", "compact", "timeout-ms"],
+        flags: &[
+            "window-id",
+            "app",
+            "root",
+            "max-depth",
+            "interactive-only",
+            "include-bounds",
+            "compact",
+            "timeout-ms",
+        ],
         values: 0,
         reference: false,
         cap: SNAPSHOT,
     },
     Allowed {
         name: "find",
-        flags: &["window-id", "app", "root", "role", "name", "text", "value", "state", "exact", "limit", "first", "timeout-ms"],
+        flags: &[
+            "window-id",
+            "app",
+            "root",
+            "role",
+            "name",
+            "text",
+            "value",
+            "state",
+            "exact",
+            "limit",
+            "first",
+            "timeout-ms",
+        ],
         values: 0,
         reference: false,
         cap: READ,
     },
-    Allowed { name: "get", flags: &["property", "timeout-ms"], values: 1, reference: true, cap: READ },
-    Allowed { name: "is", flags: &["property", "timeout-ms"], values: 1, reference: true, cap: READ },
-    Allowed { name: "click", flags: &["timeout-ms"], values: 1, reference: true, cap: ACT },
-    Allowed { name: "toggle", flags: &["timeout-ms"], values: 1, reference: true, cap: ACT },
-    Allowed { name: "expand", flags: &["timeout-ms"], values: 1, reference: true, cap: ACT },
-    Allowed { name: "collapse", flags: &["timeout-ms"], values: 1, reference: true, cap: ACT },
-    Allowed { name: "scroll-to", flags: &["timeout-ms"], values: 1, reference: true, cap: ACT },
-    Allowed { name: "set-value", flags: &["timeout-ms"], values: 2, reference: true, cap: ACT },
-    Allowed { name: "type", flags: &["timeout-ms"], values: 2, reference: true, cap: ACT },
-    Allowed { name: "select", flags: &["timeout-ms"], values: 2, reference: true, cap: ACT },
+    Allowed {
+        name: "get",
+        flags: &["property", "timeout-ms"],
+        values: 1,
+        reference: true,
+        cap: READ,
+    },
+    Allowed {
+        name: "is",
+        flags: &["property", "timeout-ms"],
+        values: 1,
+        reference: true,
+        cap: READ,
+    },
+    Allowed {
+        name: "click",
+        flags: &["timeout-ms"],
+        values: 1,
+        reference: true,
+        cap: ACT,
+    },
+    Allowed {
+        name: "toggle",
+        flags: &["timeout-ms"],
+        values: 1,
+        reference: true,
+        cap: ACT,
+    },
+    Allowed {
+        name: "expand",
+        flags: &["timeout-ms"],
+        values: 1,
+        reference: true,
+        cap: ACT,
+    },
+    Allowed {
+        name: "collapse",
+        flags: &["timeout-ms"],
+        values: 1,
+        reference: true,
+        cap: ACT,
+    },
+    Allowed {
+        name: "scroll-to",
+        flags: &["timeout-ms"],
+        values: 1,
+        reference: true,
+        cap: ACT,
+    },
+    Allowed {
+        name: "set-value",
+        flags: &["timeout-ms"],
+        values: 2,
+        reference: true,
+        cap: ACT,
+    },
+    Allowed {
+        name: "type",
+        flags: &["timeout-ms"],
+        values: 2,
+        reference: true,
+        cap: ACT,
+    },
+    Allowed {
+        name: "select",
+        flags: &["timeout-ms"],
+        values: 2,
+        reference: true,
+        cap: ACT,
+    },
 ];
 
 /// `@<snapshot>:e<n>`.
@@ -176,7 +282,8 @@ impl Breaker {
     }
 
     pub fn failed(&mut self, now: Instant) {
-        self.failures.retain(|at| now.duration_since(*at) < BREAKER_WINDOW);
+        self.failures
+            .retain(|at| now.duration_since(*at) < BREAKER_WINDOW);
         self.failures.push(now);
         if self.failures.len() >= BREAKER_FAILURES {
             self.open_until = Some(now + BREAKER_OPEN);
@@ -235,14 +342,21 @@ fn child_env(command: &mut Command, state_dir: Option<&Path>, binary: &Path) {
         command.env("AGENT_DESKTOP_HOME", dir);
     }
     // Its macOS helper sits next to it (bundled), never one found elsewhere.
-    if let Some(helper) = binary.parent().map(|dir| dir.join("agent-desktop-macos-helper")) {
+    if let Some(helper) = binary
+        .parent()
+        .map(|dir| dir.join("agent-desktop-macos-helper"))
+    {
         if helper.is_file() {
             command.env("AGENT_DESKTOP_MACOS_HELPER_PATH", helper);
         }
     }
 }
 
-fn reader<R: Read + Send + 'static>(mut from: R, max: usize, over: Option<Arc<AtomicBool>>) -> mpsc::Receiver<Vec<u8>> {
+fn reader<R: Read + Send + 'static>(
+    mut from: R,
+    max: usize,
+    over: Option<Arc<AtomicBool>>,
+) -> mpsc::Receiver<Vec<u8>> {
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -295,7 +409,9 @@ mod job {
                     &info as *const _ as *const core::ffi::c_void,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
-                if set.is_err() || AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).is_err() {
+                if set.is_err()
+                    || AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).is_err()
+                {
                     let _ = CloseHandle(job);
                     return None;
                 }
@@ -323,7 +439,13 @@ pub fn run_cli(binary: &Path, argv: &[String], timeout: Duration, state_dir: Opt
     run_capped(binary, argv, timeout, state_dir, MAX_STDOUT)
 }
 
-fn run_capped(binary: &Path, argv: &[String], timeout: Duration, state_dir: Option<&Path>, max: usize) -> Run {
+fn run_capped(
+    binary: &Path,
+    argv: &[String],
+    timeout: Duration,
+    state_dir: Option<&Path>,
+    max: usize,
+) -> Run {
     let mut command = Command::new(binary);
     command
         .args(argv)
@@ -374,7 +496,11 @@ fn run_capped(binary: &Path, argv: &[String], timeout: Duration, state_dir: Opti
             break Ended::TooLarge;
         }
         match child.try_wait() {
-            Ok(Some(status)) => break Ended::Exited { code: status.code() },
+            Ok(Some(status)) => {
+                break Ended::Exited {
+                    code: status.code(),
+                }
+            }
             Ok(None) => {}
             Err(_) => {
                 kill(&mut child);
@@ -398,7 +524,11 @@ fn run_capped(binary: &Path, argv: &[String], timeout: Duration, state_dir: Opti
     *RUNNING.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let stdout = stdout.recv_timeout(DRAIN).unwrap_or_default();
     let stderr = stderr.recv_timeout(DRAIN).unwrap_or_default();
-    let ended = if over.load(Ordering::SeqCst) { Ended::TooLarge } else { ended };
+    let ended = if over.load(Ordering::SeqCst) {
+        Ended::TooLarge
+    } else {
+        ended
+    };
     Run {
         ended,
         stdout,
@@ -439,15 +569,24 @@ pub fn reply_of(run: Run) -> Reply {
     }
     match run.ended {
         Ended::TimedOut => Reply {
-            body: failure("timeout", "agent-desktop didn't answer in time and was stopped"),
+            body: failure(
+                "timeout",
+                "agent-desktop didn't answer in time and was stopped",
+            ),
             failed: true,
         },
         Ended::TooLarge => Reply {
-            body: failure("ax-failed", "tree too large: use maxDepth or a narrower root"),
+            body: failure(
+                "ax-failed",
+                "tree too large: use maxDepth or a narrower root",
+            ),
             failed: false,
         },
         Ended::NotStarted(error) => Reply {
-            body: failure("unavailable", format!("agent-desktop couldn't start: {error}")),
+            body: failure(
+                "unavailable",
+                format!("agent-desktop couldn't start: {error}"),
+            ),
             failed: true,
         },
         Ended::Exited { code } => match envelope(&run.stdout) {
@@ -474,7 +613,11 @@ pub fn binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RTX_AGENT_DESKTOP_BIN").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    let name = if cfg!(windows) { "agent-desktop.exe" } else { "agent-desktop" };
+    let name = if cfg!(windows) {
+        "agent-desktop.exe"
+    } else {
+        "agent-desktop"
+    };
     let candidate = std::env::current_exe().ok()?.parent()?.join(name);
     candidate.is_file().then_some(candidate)
 }
@@ -571,7 +714,12 @@ impl Ax {
 
     /// Start a call. `Some(reply)` answers now (refused, busy, off); None: `done` gets the reply
     /// from a worker thread later.
-    pub fn start(&mut self, id: Value, request: &Value, done: impl FnOnce(Done) + Send + 'static) -> Option<Value> {
+    pub fn start(
+        &mut self,
+        id: Value,
+        request: &Value,
+        done: impl FnOnce(Done) + Send + 'static,
+    ) -> Option<Value> {
         let argv: Option<Vec<String>> = request["argv"].as_array().and_then(|list| {
             list.iter()
                 .map(|a| a.as_str().map(str::to_string))
@@ -599,7 +747,11 @@ impl Ax {
             ));
         };
         // A failed version check: off until it is due again.
-        let check = self.version.lock().unwrap_or_else(|p| p.into_inner()).due(Instant::now());
+        let check = self
+            .version
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .due(Instant::now());
         let check = match check {
             Ok(check) => check,
             Err(left) => {
@@ -632,22 +784,32 @@ impl Ax {
                 }
             }
             // Its own budget, before the call's: the call keeps its whole deadline.
-            let pinned = !check || {
-                let run = run_cli(&binary, &["version".to_string()], VERSION_CHECK, state_dir.as_deref());
-                let ok = envelope(&run.stdout).is_some_and(|e| is_pinned(&e));
-                if !ok {
-                    eprintln!(
+            let pinned = !check
+                || {
+                    let run = run_cli(
+                        &binary,
+                        &["version".to_string()],
+                        VERSION_CHECK,
+                        state_dir.as_deref(),
+                    );
+                    let ok = envelope(&run.stdout).is_some_and(|e| is_pinned(&e));
+                    if !ok {
+                        eprintln!(
                         "[ax] agent-desktop isn't version {PINNED_VERSION}: accessibility is off for {} s",
                         VERSION_RETRY.as_secs()
                     );
-                }
-                *version.lock().unwrap_or_else(|p| p.into_inner()) = Version::checked(ok, Instant::now());
-                ok
-            };
+                    }
+                    *version.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Version::checked(ok, Instant::now());
+                    ok
+                };
             let reply = if !pinned {
                 let mut body = wrong_version();
                 body["retryAfterMs"] = json!(VERSION_RETRY.as_millis() as u64);
-                Reply { body, failed: false }
+                Reply {
+                    body,
+                    failed: false,
+                }
             } else {
                 reply_of(run_cli(&binary, &argv, timeout, state_dir.as_deref()))
             };
@@ -682,9 +844,22 @@ mod tests {
 
     #[test]
     fn argv_is_held_to_the_allow_list() {
-        assert!(check_argv(&strings(&["snapshot", "--window-id=w-42", "--max-depth=30", "--interactive-only"])).is_ok());
+        assert!(check_argv(&strings(&[
+            "snapshot",
+            "--window-id=w-42",
+            "--max-depth=30",
+            "--interactive-only"
+        ]))
+        .is_ok());
         assert!(check_argv(&strings(&["click", "--", "@s1:e7"])).is_ok());
-        assert!(check_argv(&strings(&["type", "--timeout-ms=8000", "--", "@s1:e7", "--headed"])).is_ok());
+        assert!(check_argv(&strings(&[
+            "type",
+            "--timeout-ms=8000",
+            "--",
+            "@s1:e7",
+            "--headed"
+        ]))
+        .is_ok());
         // --headed, anywhere a flag goes, and press / key chords never.
         assert!(check_argv(&strings(&["snapshot", "--headed"])).is_err());
         assert!(check_argv(&strings(&["click", "--headed", "--", "@s1:e7"])).is_err());
@@ -718,7 +893,10 @@ mod tests {
         breaker.failed(start + Duration::from_secs(90));
         let left = breaker.open(start + Duration::from_secs(91)).unwrap();
         assert!(left > Duration::from_secs(298) && left <= BREAKER_OPEN);
-        assert_eq!(breaker.open(start + Duration::from_secs(91) + BREAKER_OPEN), None);
+        assert_eq!(
+            breaker.open(start + Duration::from_secs(91) + BREAKER_OPEN),
+            None
+        );
     }
 
     #[test]
@@ -735,8 +913,15 @@ mod tests {
 
     #[test]
     fn replies_map_how_it_ended() {
-        let run = |ended, stdout: &str| Run { ended, stdout: stdout.as_bytes().to_vec(), stderr: String::new() };
-        let ok = reply_of(run(Ended::Exited { code: Some(1) }, "log line\n{\"ok\":false,\"error\":{\"code\":\"STALE_REF\"}}\n"));
+        let run = |ended, stdout: &str| Run {
+            ended,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: String::new(),
+        };
+        let ok = reply_of(run(
+            Ended::Exited { code: Some(1) },
+            "log line\n{\"ok\":false,\"error\":{\"code\":\"STALE_REF\"}}\n",
+        ));
         assert_eq!(ok.body["ok"], true);
         assert_eq!(ok.body["result"]["error"]["code"], "STALE_REF");
         assert!(!ok.failed);
@@ -744,11 +929,18 @@ mod tests {
         assert_eq!(crashed.body["code"], "ax-crashed");
         assert!(crashed.failed);
         let late = reply_of(run(Ended::TimedOut, ""));
-        assert_eq!((late.body["code"].as_str(), late.failed), (Some("timeout"), true));
+        assert_eq!(
+            (late.body["code"].as_str(), late.failed),
+            (Some("timeout"), true)
+        );
         let big = reply_of(run(Ended::TooLarge, ""));
         assert_eq!(big.body["code"], "ax-failed");
-        assert!(is_pinned(&json!({ "ok": true, "data": { "version": "1.0.2" } })));
-        assert!(!is_pinned(&json!({ "ok": true, "data": { "version": "1.0.3" } })));
+        assert!(is_pinned(
+            &json!({ "ok": true, "data": { "version": "1.0.2" } })
+        ));
+        assert!(!is_pinned(
+            &json!({ "ok": true, "data": { "version": "1.0.3" } })
+        ));
     }
 
     #[cfg(unix)]
@@ -777,11 +969,23 @@ mod tests {
             let marker = std::env::temp_dir().join(format!("rtx-ax-{}-child", std::process::id()));
             let _ = std::fs::remove_file(&marker);
             // It starts a child that would write the marker later, then hangs.
-            let cli = cli("hang", &format!("(sleep 2; touch '{}') &\nsleep 30", marker.display()));
+            let cli = cli(
+                "hang",
+                &format!("(sleep 2; touch '{}') &\nsleep 30", marker.display()),
+            );
             let started = Instant::now();
-            let run = run_cli(&cli, &strings(&["list-apps"]), Duration::from_millis(300), None);
+            let run = run_cli(
+                &cli,
+                &strings(&["list-apps"]),
+                Duration::from_millis(300),
+                None,
+            );
             assert_eq!(run.ended, Ended::TimedOut);
-            assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
             std::thread::sleep(Duration::from_millis(2500));
             assert!(!marker.exists(), "the CLI's own child outlived the kill");
         }
@@ -789,7 +993,13 @@ mod tests {
         #[test]
         fn output_over_the_cap_is_cut_and_refused() {
             let cli = cli("big", "yes aaaaaaaaaaaaaaaa | head -c 300000; sleep 5");
-            let run = run_capped(&cli, &strings(&["snapshot"]), Duration::from_secs(5), None, 100_000);
+            let run = run_capped(
+                &cli,
+                &strings(&["snapshot"]),
+                Duration::from_secs(5),
+                None,
+                100_000,
+            );
             assert_eq!(run.ended, Ended::TooLarge);
             assert!(run.stdout.len() <= 100_000);
             assert_eq!(reply_of(run).body["code"], "ax-failed");
@@ -800,7 +1010,12 @@ mod tests {
             let cli = cli("ok", "echo \"{\\\"ok\\\":true,\\\"data\\\":{\\\"home\\\":\\\"$AGENT_DESKTOP_HOME\\\",\\\"argv\\\":\\\"$*\\\",\\\"secret\\\":\\\"$RTX_SECRET_FOR_TEST\\\"}}\"");
             std::env::set_var("RTX_SECRET_FOR_TEST", "s3cret");
             let dir = std::env::temp_dir().join("rtx-ax-state");
-            let run = run_cli(&cli, &strings(&["click", "--", "@s1:e2"]), Duration::from_secs(5), Some(&dir));
+            let run = run_cli(
+                &cli,
+                &strings(&["click", "--", "@s1:e2"]),
+                Duration::from_secs(5),
+                Some(&dir),
+            );
             let reply = reply_of(run);
             let data = &reply.body["result"]["data"];
             assert_eq!(data["home"], dir.display().to_string());
@@ -818,12 +1033,16 @@ mod tests {
             let request = json!({ "op": "ax", "argv": ["list-apps"], "timeoutMs": 4000 });
             let started = Instant::now();
             let first = send.clone();
-            assert!(ax.start(json!(7), &request, move |done| first.send(done).unwrap()).is_none());
+            assert!(ax
+                .start(json!(7), &request, move |done| first.send(done).unwrap())
+                .is_none());
             // Not waiting for it: a screenshot's reply would go out now.
             assert!(started.elapsed() < Duration::from_millis(200));
             // A second call while the first runs is busy.
             let second = send.clone();
-            let busy = ax.start(json!(8), &request, move |done| second.send(done).unwrap()).unwrap();
+            let busy = ax
+                .start(json!(8), &request, move |done| second.send(done).unwrap())
+                .unwrap();
             assert_eq!(busy["code"], "busy");
             let done = receive.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(done.id, json!(7));
@@ -831,8 +1050,13 @@ mod tests {
             ax.finished(&done);
             // Free again.
             let third = send;
-            assert!(ax.start(json!(9), &request, move |done| third.send(done).unwrap()).is_none());
-            assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap().id, json!(9));
+            assert!(ax
+                .start(json!(9), &request, move |done| third.send(done).unwrap())
+                .is_none());
+            assert_eq!(
+                receive.recv_timeout(Duration::from_secs(5)).unwrap().id,
+                json!(9)
+            );
         }
 
         #[test]
@@ -843,7 +1067,9 @@ mod tests {
             let request = json!({ "op": "ax", "argv": ["list-apps"] });
             for id in 0..3 {
                 let send = send.clone();
-                assert!(ax.start(json!(id), &request, move |done| send.send(done).unwrap()).is_none());
+                assert!(ax
+                    .start(json!(id), &request, move |done| send.send(done).unwrap())
+                    .is_none());
                 let done = receive.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert_eq!(done.reply.body["code"], "ax-crashed");
                 ax.finished(&done);
@@ -885,7 +1111,9 @@ mod tests {
             let (send, receive) = mpsc::channel();
             let request = json!({ "argv": ["list-apps"] });
             let first = send.clone();
-            assert!(ax.start(json!(1), &request, move |done| first.send(done).unwrap()).is_none());
+            assert!(ax
+                .start(json!(1), &request, move |done| first.send(done).unwrap())
+                .is_none());
             let done = receive.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(done.reply.body["code"], "unavailable");
             assert!(!done.reply.failed);
@@ -893,21 +1121,41 @@ mod tests {
             let off = ax.start(json!(2), &request, |_| {}).unwrap();
             assert_eq!(off["code"], "unavailable");
             let left = off["retryAfterMs"].as_u64().unwrap();
-            assert!(left > 50_000 && left <= VERSION_RETRY.as_millis() as u64, "{left}");
+            assert!(
+                left > 50_000 && left <= VERSION_RETRY.as_millis() as u64,
+                "{left}"
+            );
             assert!(!dir.join("calls").exists());
             // A minute later it is checked again, passes, and the call runs.
             *ax.version.lock().unwrap() = Version::Failed(Instant::now() - VERSION_RETRY);
             let second = send.clone();
-            assert!(ax.start(json!(3), &request, move |done| second.send(done).unwrap()).is_none());
+            assert!(ax
+                .start(json!(3), &request, move |done| second.send(done).unwrap())
+                .is_none());
             let done = receive.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(done.reply.body["ok"], true);
             assert_eq!(*ax.version.lock().unwrap(), Version::Pinned);
             // Kept: the next call doesn't check again.
             let _ = std::fs::remove_file(&seen);
             let third = send;
-            assert!(ax.start(json!(4), &request, move |done| third.send(done).unwrap()).is_none());
-            assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap().reply.body["ok"], true);
-            assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().lines().count(), 2);
+            assert!(ax
+                .start(json!(4), &request, move |done| third.send(done).unwrap())
+                .is_none());
+            assert_eq!(
+                receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .reply
+                    .body["ok"],
+                true
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                2
+            );
         }
 
         #[test]
@@ -915,11 +1163,17 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("rtx-ax-{}-old", std::process::id()));
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join("agent-desktop");
-            std::fs::write(&path, "#!/bin/sh\necho '{\"ok\":true,\"data\":{\"version\":\"0.9.0\"}}'\n").unwrap();
+            std::fs::write(
+                &path,
+                "#!/bin/sh\necho '{\"ok\":true,\"data\":{\"version\":\"0.9.0\"}}'\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut ax = Ax::with_binary(path);
             let (send, receive) = mpsc::channel();
-            ax.start(json!(1), &json!({ "argv": ["list-apps"] }), move |done| send.send(done).unwrap());
+            ax.start(json!(1), &json!({ "argv": ["list-apps"] }), move |done| {
+                send.send(done).unwrap()
+            });
             let done = receive.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(done.reply.body["code"], "unavailable");
         }

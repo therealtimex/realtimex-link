@@ -476,12 +476,24 @@ impl RequestStore {
     }
 
     pub fn deny(&self, reference: &str) -> bool {
-        self.settle(|r| r.reference == reference, &["pending"], "denied", None, None)
+        self.settle(
+            |r| r.reference == reference,
+            &["pending"],
+            "denied",
+            None,
+            None,
+        )
     }
 
     /// The client couldn't be admitted after all (revoked meanwhile): the requester is denied.
     pub fn deny_decided(&self, reference: &str) -> bool {
-        self.settle(|r| r.reference == reference, &["deciding"], "denied", None, None)
+        self.settle(
+            |r| r.reference == reference,
+            &["deciding"],
+            "denied",
+            None,
+            None,
+        )
     }
 }
 

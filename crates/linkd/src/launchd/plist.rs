@@ -142,8 +142,11 @@ mod tests {
             // After ProgramArguments, like the per-user login item (autostart.rs).
             let associated = text.find("<key>AssociatedBundleIdentifiers</key>").unwrap();
             assert!(associated > text.find("<key>ProgramArguments</key>").unwrap());
-            assert!(value_after(&text, "AssociatedBundleIdentifiers").starts_with("<string>co.realtimex.ai</string>"));
-            assert!(text.contains("<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>"));
+            assert!(value_after(&text, "AssociatedBundleIdentifiers")
+                .starts_with("<string>co.realtimex.ai</string>"));
+            assert!(text.contains(
+                "<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>"
+            ));
         }
     }
 
@@ -154,15 +157,18 @@ mod tests {
         assert!(text.contains("<string>/var/run/ai.realtimex.link.sock</string>"));
         // 0666 in decimal.
         assert!(text.contains("<key>SockPathMode</key>\n      <integer>438</integer>"));
-        assert!(text.contains(&format!("<key>PATH</key>\n    <string>{FIXED_PATH}</string>")));
+        assert!(text.contains(&format!(
+            "<key>PATH</key>\n    <string>{FIXED_PATH}</string>"
+        )));
         assert!(!text.contains("LimitLoadToSessionType"));
     }
 
     #[test]
     fn the_session_job_loads_at_the_login_window_and_in_aqua() {
         let text = session(&root_program());
-        assert!(value_after(&text, "LimitLoadToSessionType")
-            .starts_with("<array>\n    <string>LoginWindow</string>\n    <string>Aqua</string>\n  </array>"));
+        assert!(value_after(&text, "LimitLoadToSessionType").starts_with(
+            "<array>\n    <string>LoginWindow</string>\n    <string>Aqua</string>\n  </array>"
+        ));
         assert!(value_after(&text, "ProcessType").starts_with("<string>Interactive</string>"));
         assert!(!text.contains("Sockets"));
     }
@@ -177,7 +183,10 @@ mod tests {
     #[test]
     fn plutil_accepts_both() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [("service", service(&root_program())), ("session", session(&root_program()))] {
+        for (name, text) in [
+            ("service", service(&root_program())),
+            ("session", session(&root_program())),
+        ] {
             let path = dir.path().join(format!("{name}.plist"));
             std::fs::write(&path, text).unwrap();
             let status = std::process::Command::new("/usr/bin/plutil")

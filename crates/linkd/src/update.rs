@@ -404,8 +404,7 @@ pub(crate) fn codesign_requirement(team: &str) -> Option<String> {
 /// then open whatever is installed, whether that worked or not (`;`, not `&&`). The install
 /// stops the running Link only once it can replace it; either way one runs again.
 #[cfg(any(target_os = "macos", test))]
-const MACOS_HELPER: &str =
-    r#""$1" install "$2"; /usr/bin/open -g -a "$2" --args --background"#;
+const MACOS_HELPER: &str = r#""$1" install "$2"; /usr/bin/open -g -a "$2" --args --background"#;
 
 /// Start a helper in its own session, so it outlives this daemon when an install stops it.
 #[cfg(unix)]
@@ -638,8 +637,8 @@ fn download_dir(version: &str) -> Result<std::path::PathBuf> {
 
 #[cfg(windows)]
 mod platform {
-    use super::*;
     use super::authenticode::{self, Signature};
+    use super::*;
 
     fn signature(path: &Path) -> Option<Signature> {
         // util::command: no console flashing up.
@@ -758,7 +757,10 @@ impl LinuxOutcome {
                 .unwrap_or_default()
                 .to_string()
         });
-        match result.map(str::trim).and_then(|code| code.parse::<i32>().ok()) {
+        match result
+            .map(str::trim)
+            .and_then(|code| code.parse::<i32>().ok())
+        {
             Some(0) => Self::Installed,
             Some(126) => Self::Cancelled,
             Some(127) => Self::NotAuthorized(detail),
@@ -923,7 +925,14 @@ mod tests {
         assert!(requirement.contains("certificate leaf[field.1.2.840.113635.100.6.1.13] exists"));
         assert!(requirement.ends_with("certificate leaf[subject.OU] = \"ABCDE12345\""));
         assert!(!requirement.contains('\n'));
-        for team in ["", "not set", "abcde12345", "ABCDE1234", "ABCDE\"1234", "ABCDE 1234"] {
+        for team in [
+            "",
+            "not set",
+            "abcde12345",
+            "ABCDE1234",
+            "ABCDE\"1234",
+            "ABCDE 1234",
+        ] {
             assert!(codesign_requirement(team).is_none(), "{team}");
         }
     }
@@ -993,7 +1002,8 @@ mod tests {
     #[test]
     fn windows_scripts_quote_paths() {
         let script = authenticode::script(Path::new(r"C:\Temp\it's\setup.exe"));
-        assert!(script.starts_with(r"$s = Get-AuthenticodeSignature -LiteralPath 'C:\Temp\it''s\setup.exe'"));
+        assert!(script
+            .starts_with(r"$s = Get-AuthenticodeSignature -LiteralPath 'C:\Temp\it''s\setup.exe'"));
         assert!(!script.contains("{path}"));
         let helper = authenticode::helper_script(
             Path::new(r"C:\Temp\setup.exe"),
@@ -1023,7 +1033,9 @@ mod tests {
 
     #[test]
     fn no_new_privs_is_read_from_proc_status() {
-        assert!(no_new_privs("Name:\trtx-linkd\nNoNewPrivs:\t1\nSeccomp:\t0\n"));
+        assert!(no_new_privs(
+            "Name:\trtx-linkd\nNoNewPrivs:\t1\nSeccomp:\t0\n"
+        ));
         assert!(!no_new_privs("Name:\trtx-linkd\nNoNewPrivs:\t0\n"));
         assert!(!no_new_privs(""));
     }
@@ -1094,19 +1106,30 @@ mod tests {
 
     #[test]
     fn linux_outcomes_tell_cancelled_from_failed() {
-        assert_eq!(LinuxOutcome::from(Some("0\n"), "", ""), LinuxOutcome::Installed);
+        assert_eq!(
+            LinuxOutcome::from(Some("0\n"), "", ""),
+            LinuxOutcome::Installed
+        );
         assert_eq!(
             LinuxOutcome::from(Some("126\n"), "", "Request dismissed"),
             LinuxOutcome::Cancelled
         );
         assert_eq!(
-            LinuxOutcome::from(Some("127\n"), "", "Error executing command as another user: No authentication agent found.\n"),
+            LinuxOutcome::from(
+                Some("127\n"),
+                "",
+                "Error executing command as another user: No authentication agent found.\n"
+            ),
             LinuxOutcome::NotAuthorized(
                 "Error executing command as another user: No authentication agent found.".into()
             )
         );
         assert_eq!(
-            LinuxOutcome::from(Some("1\n"), "", "warn\nRealTimeX Link did not stop: /opt/RealTimeX Link\n\n"),
+            LinuxOutcome::from(
+                Some("1\n"),
+                "",
+                "warn\nRealTimeX Link did not stop: /opt/RealTimeX Link\n\n"
+            ),
             LinuxOutcome::Failed("RealTimeX Link did not stop: /opt/RealTimeX Link".into())
         );
         assert_eq!(
@@ -1171,13 +1194,18 @@ mod tests {
         updater.settle(LinuxOutcome::Cancelled);
         let status = updater.status();
         assert_eq!(status["busy"], Value::Null);
-        assert!(status["installError"].as_str().unwrap().contains("cancelled"));
+        assert!(status["installError"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"));
     }
 
     #[test]
     fn a_failed_linux_install_reports_why() {
         let updater = pending_updater();
-        updater.settle(LinuxOutcome::NotAuthorized("No authentication agent found.".into()));
+        updater.settle(LinuxOutcome::NotAuthorized(
+            "No authentication agent found.".into(),
+        ));
         let status = updater.status();
         assert_eq!(status["busy"], Value::Null);
         assert!(status["installError"]
@@ -1240,7 +1268,10 @@ mod tests {
             "The update couldn't be installed: could not install /opt/RealTimeX Link: No space \
              left on device"
         );
-        assert!(!attempt_left, "the attempt's folder is removed once reported");
+        assert!(
+            !attempt_left,
+            "the attempt's folder is removed once reported"
+        );
         assert_eq!(reported_again["installError"], Value::Null);
 
         // The restarted Link knows no release yet (latest None, not available): the window shows
@@ -1258,7 +1289,10 @@ mod tests {
         // Nor does one that fails: that is the check's own error, beside it.
         restarted.record_check(Err(anyhow!("offline")));
         let after_failed_check = restarted.status();
-        assert!(after_failed_check["error"].as_str().unwrap().contains("offline"));
+        assert!(after_failed_check["error"]
+            .as_str()
+            .unwrap()
+            .contains("offline"));
         assert_eq!(after_failed_check["installError"], reported["installError"]);
     }
 

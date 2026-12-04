@@ -65,7 +65,8 @@
 //!
 //! ```text
 //! {"id":20,"op":"health"} -> {"id":20,"ok":true,"peers":[{"session":1,"connected":true,
-//!     "ageMs":4100,"connectedMs":3900,"frameAgeMs":40}]}   (frameAgeMs null before the first)
+//!     "ageMs":4100,"connectedMs":3900,"frameAgeMs":40}]}   (frameAgeMs: since a frame was
+//!     captured, or failed for a known reason; null before the first)
 //! ```
 //!
 //! Errors answer `{"id":..,"ok":false,"error":"…"}`, with a `"code"` when the server can say
@@ -661,7 +662,8 @@ impl Controller {
                 refuse_when_locked()?;
                 let listed = platform::list_windows()?;
                 let displays = self.display_infos()?;
-                let windows: Vec<Value> = listed.iter().map(|w| window_json(w, &displays)).collect();
+                let windows: Vec<Value> =
+                    listed.iter().map(|w| window_json(w, &displays)).collect();
                 Ok(json!({ "windows": windows }))
             }
             "focus_window" => {
@@ -728,7 +730,10 @@ fn wayland_capture_error(error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     if platform::lock_state() == Some(true) {
-        return platform::refused("screen-locked", "The screen is locked. Unlock it to see it here.");
+        return platform::refused(
+            "screen-locked",
+            "The screen is locked. Unlock it to see it here.",
+        );
     }
     platform::refused(
         "unavailable",
@@ -1110,7 +1115,9 @@ fn capture(max_width: u32, display: Option<&str>) -> Result<platform::Shot> {
     #[cfg(target_os = "macos")]
     {
         let display = display.map(str::to_string);
-        platform::capture_bounded(move || platform::capture_display_on(display.as_deref(), max_width))
+        platform::capture_bounded(move || {
+            platform::capture_display_on(display.as_deref(), max_width)
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1189,15 +1196,27 @@ impl Controller {
                 let display = display.as_deref();
                 let frame = injected_unavailable(display).and_then(|()| {
                     if platform::screenshot_needs_input() {
-                        self.input().and_then(|input| input.frame(max_width, display))
+                        self.input()
+                            .and_then(|input| input.frame(max_width, display))
                     } else {
                         capture_frame(max_width, display)
                     }
                 });
                 let frame = self.note_capture(frame);
+                // realtimex-link#17 QA: a frame counts when it was captured, or failed for a
+                // known reason (a display gone or unavailable, a locked screen), which the view
+                // shows. An unknown capture error (GNOME's "Unknown stream" after a helper before
+                // this one was stopped) doesn't: frameAgeMs then grows and rtx-linkd starts a new
+                // helper instead of answering errors forever.
+                let counts = match &frame {
+                    Ok(_) => true,
+                    Err(error) => error_code(error).is_some(),
+                };
                 let _ = reply.send(peer::SessionIn::Frame(frame));
-                if let Some(view) = self.views.get_mut(&session) {
-                    view.last_frame = Some(Instant::now());
+                if counts {
+                    if let Some(view) = self.views.get_mut(&session) {
+                        view.last_frame = Some(Instant::now());
+                    }
                 }
             }
             ToMain::DisplayLost {
@@ -1239,7 +1258,9 @@ mod tests {
         assert!(mutter_session_gone(
             "org.freedesktop.DBus.Error.UnknownMethod: Object does not exist at path \u{201c}/org/gnome/Mutter/RemoteDesktop/Session/u3\u{201d}"
         ));
-        assert!(mutter_session_gone("no such object /org/gnome/Mutter/ScreenCast/Session/u7"));
+        assert!(mutter_session_gone(
+            "no such object /org/gnome/Mutter/ScreenCast/Session/u7"
+        ));
         assert!(!mutter_session_gone("the display's picture is short"));
     }
 
@@ -1293,14 +1314,23 @@ mod tests {
 
     #[test]
     fn ctrl_alt_delete_is_the_secure_attention_chord() {
-        assert!(secure_attention_chord("Delete", ["ControlLeft", "AltLeft"].into_iter()));
+        assert!(secure_attention_chord(
+            "Delete",
+            ["ControlLeft", "AltLeft"].into_iter()
+        ));
         assert!(secure_attention_chord(
             "Delete",
             ["AltRight", "ShiftLeft", "ControlRight"].into_iter()
         ));
-        assert!(!secure_attention_chord("Delete", ["ControlLeft"].into_iter()));
+        assert!(!secure_attention_chord(
+            "Delete",
+            ["ControlLeft"].into_iter()
+        ));
         assert!(!secure_attention_chord("Delete", ["AltLeft"].into_iter()));
-        assert!(!secure_attention_chord("Backspace", ["ControlLeft", "AltLeft"].into_iter()));
+        assert!(!secure_attention_chord(
+            "Backspace",
+            ["ControlLeft", "AltLeft"].into_iter()
+        ));
         let held: BTreeSet<u32> = [0xffe3, 0xffe9].into();
         assert!(secure_attention_keysyms(0xffff, &held));
         assert!(!secure_attention_keysyms(0xff08, &held));

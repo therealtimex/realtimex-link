@@ -530,10 +530,17 @@ mod tests {
         // realtimex-link#13: the computer is reachable, its helper isn't.
         let body = ApiError::coded(503, "no-session-bridge", "x").body();
         assert_eq!(
-            (body["retry"].as_str(), body["retryAfterMs"].as_u64(), body["delivery"].as_str()),
+            (
+                body["retry"].as_str(),
+                body["retryAfterMs"].as_u64(),
+                body["delivery"].as_str()
+            ),
             (Some("after"), Some(10_000), Some("none"))
         );
-        assert!(body["suggestion"].as_str().unwrap().starts_with("Remote control isn't available on this computer right now"));
+        assert!(body["suggestion"]
+            .as_str()
+            .unwrap()
+            .starts_with("Remote control isn't available on this computer right now"));
         // A code the table doesn't list: nothing invented beyond the retry rule.
         let body = ApiError::coded(409, "request-settled", "x").body();
         assert_eq!(body["retry"], "no");

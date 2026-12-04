@@ -210,8 +210,10 @@ impl FrameStream {
         static STREAMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
-        let fifo = std::path::Path::new(&dir)
-            .join(format!("rtx-control-frames-{}-{n}.bgrx", std::process::id()));
+        let fifo = std::path::Path::new(&dir).join(format!(
+            "rtx-control-frames-{}-{n}.bgrx",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&fifo);
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
         // SAFETY: a valid NUL-terminated path.
@@ -220,11 +222,7 @@ impl FrameStream {
         }
         let mut command = command(&fifo);
         die_with_parent(&mut command);
-        let mut child = match command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let mut child = match command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
             Ok(child) => child,
             Err(error) => {
                 let _ = std::fs::remove_file(&fifo);
@@ -413,32 +411,33 @@ impl WaylandInput {
         // An empty connector records the primary monitor, as before #12. With no monitor
         // attached there is none: record virtual ones, of the size the frame pipeline asks for
         // (#9). As platform monitors, the desktop lays out on them as on real ones.
-        let headless = match sc_session.call::<_, _, OwnedObjectPath>("RecordMonitor", &("", record())) {
-            Ok(path) => {
-                let primary = primary_of(&monitors);
-                streams.push((primary.clone(), path, None));
-                for info in chosen.iter().filter(|m| m.id != primary.id) {
-                    match sc_session.call("RecordMonitor", &(info.id.as_str(), record())) {
-                        Ok(path) => streams.push((info.clone(), path, None)),
-                        // Gone since it was listed: the next list starts over without it.
-                        Err(error) => eprintln!("[wayland] {} not recorded: {error}", info.id),
+        let headless =
+            match sc_session.call::<_, _, OwnedObjectPath>("RecordMonitor", &("", record())) {
+                Ok(path) => {
+                    let primary = primary_of(&monitors);
+                    streams.push((primary.clone(), path, None));
+                    for info in chosen.iter().filter(|m| m.id != primary.id) {
+                        match sc_session.call("RecordMonitor", &(info.id.as_str(), record())) {
+                            Ok(path) => streams.push((info.clone(), path, None)),
+                            // Gone since it was listed: the next list starts over without it.
+                            Err(error) => eprintln!("[wayland] {} not recorded: {error}", info.id),
+                        }
                     }
+                    false
                 }
-                false
-            }
-            Err(error) if no_monitor(&error.to_string()) => {
-                for info in virtual_displays(VIRTUAL_DISPLAYS.load(Ordering::Relaxed)) {
-                    let mut properties = record();
-                    properties.insert("is-platform", Value::Bool(true));
-                    let path = sc_session
-                        .call("RecordVirtual", &(properties,))
-                        .context("no monitor attached, and Mutter recorded no virtual one")?;
-                    streams.push((info, path, Some(VIRTUAL_SIZE)));
+                Err(error) if no_monitor(&error.to_string()) => {
+                    for info in virtual_displays(VIRTUAL_DISPLAYS.load(Ordering::Relaxed)) {
+                        let mut properties = record();
+                        properties.insert("is-platform", Value::Bool(true));
+                        let path = sc_session
+                            .call("RecordVirtual", &(properties,))
+                            .context("no monitor attached, and Mutter recorded no virtual one")?;
+                        streams.push((info, path, Some(VIRTUAL_SIZE)));
+                    }
+                    true
                 }
-                true
-            }
-            Err(error) => return Err(error.into()),
-        };
+                Err(error) => return Err(error.into()),
+            };
 
         // Each stream's PipeWire node, once the session starts.
         let mut nodes = Vec::new();
@@ -530,7 +529,8 @@ impl WaylandInput {
     /// session's (`Meta-0`… by creation), so a new session keeps them for the same monitors.
     fn place_virtual(&mut self, conn: &Connection) {
         let Ok(listed) = monitors(conn) else { return };
-        let mut placed: Vec<DisplayInfo> = listed.into_iter().filter(|m| is_virtual(&m.id)).collect();
+        let mut placed: Vec<DisplayInfo> =
+            listed.into_iter().filter(|m| is_virtual(&m.id)).collect();
         placed.sort_by_key(|m| connector_number(&m.id));
         for (recorded, place) in self.recorded.iter_mut().zip(placed) {
             recorded.info.x = place.x;
@@ -651,9 +651,8 @@ impl WaylandInput {
     /// in a new session first when the monitors changed.
     fn index_of(&mut self, display: Option<&str>) -> Result<usize> {
         self.refresh(false)?;
-        stream_for(self.recorded.iter().map(|r| &r.info), display).ok_or_else(|| {
-            DisplayNotFound(display.unwrap_or("primary").to_string()).into()
-        })
+        stream_for(self.recorded.iter().map(|r| &r.info), display)
+            .ok_or_else(|| DisplayNotFound(display.unwrap_or("primary").to_string()).into())
     }
 
     /// Stop the frame pipelines no request used for STREAM_IDLE (a virtual monitor outlives
@@ -691,7 +690,11 @@ impl WaylandInput {
             .unwrap_or((recorded.info.width, recorded.info.height));
         self.session.call::<_, _, ()>(
             "NotifyPointerMotionAbsolute",
-            &(recorded.stream_path.as_str(), width as f64 / 2.0, height as f64 / 2.0),
+            &(
+                recorded.stream_path.as_str(),
+                width as f64 / 2.0,
+                height as f64 / 2.0,
+            ),
         )?;
         Ok(())
     }
@@ -700,7 +703,12 @@ impl WaylandInput {
     /// when the screen is changing (an action's effect shows), or else the latest. A `live`
     /// view does not wait: it nudges for the next frame and takes what is there, at most one
     /// frame behind.
-    pub fn screenshot(&mut self, max_width: u32, live: bool, display: Option<&str>) -> Result<Shot> {
+    pub fn screenshot(
+        &mut self,
+        max_width: u32,
+        live: bool,
+        display: Option<&str>,
+    ) -> Result<Shot> {
         let index = self.index_of(display)?;
         let (data, width, height) = self.latest_frame(index, live, false)?;
         super::x11::shot(
@@ -1094,11 +1102,32 @@ impl Drop for WaylandInput {
 }
 
 type MonitorSpec = (String, String, String, String);
-type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
+type Mode = (
+    String,
+    i32,
+    i32,
+    f64,
+    f64,
+    Vec<f64>,
+    HashMap<String, OwnedValue>,
+);
 type PhysicalMonitor = (MonitorSpec, Vec<Mode>, HashMap<String, OwnedValue>);
-type LogicalMonitor = (i32, i32, f64, u32, bool, Vec<MonitorSpec>, HashMap<String, OwnedValue>);
+type LogicalMonitor = (
+    i32,
+    i32,
+    f64,
+    u32,
+    bool,
+    Vec<MonitorSpec>,
+    HashMap<String, OwnedValue>,
+);
 /// Mutter's `org.gnome.Mutter.DisplayConfig.GetCurrentState` answer.
-type CurrentState = (u32, Vec<PhysicalMonitor>, Vec<LogicalMonitor>, HashMap<String, OwnedValue>);
+type CurrentState = (
+    u32,
+    Vec<PhysicalMonitor>,
+    Vec<LogicalMonitor>,
+    HashMap<String, OwnedValue>,
+);
 
 /// The connected monitors, in the picker's order: one per logical monitor (mirrored monitors
 /// show one picture), by connector.
@@ -1267,7 +1296,10 @@ fn pipeline_args(node_id: u32, size: Option<(u32, u32)>, fifo: &std::path::Path)
     // frames a second (263 MB/s at 1920x1200) through on GNOME 46 (#2683).
     args.extend(["always-copy=true", "do-timestamp=true"].map(String::from));
     if let Some((width, height)) = size {
-        args.extend(["!".into(), format!("video/x-raw,width={width},height={height}")]);
+        args.extend([
+            "!".into(),
+            format!("video/x-raw,width={width},height={height}"),
+        ]);
     }
     args.extend([
         "!".into(),
@@ -1320,7 +1352,14 @@ mod tests {
     /// GetCurrentState with these monitors: (connector, name, x, y, mode, scale, transform,
     /// primary).
     fn state(monitors: &[(&str, &str, i32, i32, (i32, i32), f64, u32, bool)]) -> CurrentState {
-        let spec = |c: &str| (c.to_string(), "GSM".to_string(), "LG".to_string(), "0x01".to_string());
+        let spec = |c: &str| {
+            (
+                c.to_string(),
+                "GSM".to_string(),
+                "LG".to_string(),
+                "0x01".to_string(),
+            )
+        };
         let physical = monitors
             .iter()
             .map(|(connector, name, _, _, (w, h), _, _, _)| {
@@ -1329,7 +1368,15 @@ mod tests {
                 (
                     spec(connector),
                     vec![
-                        ("1024x768".to_string(), 1024, 768, 60.0, 1.0, vec![1.0], other),
+                        (
+                            "1024x768".to_string(),
+                            1024,
+                            768,
+                            60.0,
+                            1.0,
+                            vec![1.0],
+                            other,
+                        ),
                         (format!("{w}x{h}"), *w, *h, 60.0, 1.0, vec![1.0], current),
                     ],
                     HashMap::from([(
@@ -1342,7 +1389,15 @@ mod tests {
         let logical = monitors
             .iter()
             .map(|(connector, _, x, y, _, scale, transform, primary)| {
-                (*x, *y, *scale, *transform, *primary, vec![spec(connector)], HashMap::new())
+                (
+                    *x,
+                    *y,
+                    *scale,
+                    *transform,
+                    *primary,
+                    vec![spec(connector)],
+                    HashMap::new(),
+                )
             })
             .collect();
         (1, physical, logical, HashMap::new())
@@ -1351,18 +1406,42 @@ mod tests {
     #[test]
     fn monitors_are_listed_from_display_config_left_to_right() {
         let list = monitors_of(&state(&[
-            ("eDP-1", "Built-in display", 0, 0, (2880, 1800), 2.0, 0, true),
-            ("HDMI-1", "DELL U2720Q", -1080, -200, (1920, 1080), 1.0, 1, false),
+            (
+                "eDP-1",
+                "Built-in display",
+                0,
+                0,
+                (2880, 1800),
+                2.0,
+                0,
+                true,
+            ),
+            (
+                "HDMI-1",
+                "DELL U2720Q",
+                -1080,
+                -200,
+                (1920, 1080),
+                1.0,
+                1,
+                false,
+            ),
         ]));
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "HDMI-1");
         assert_eq!(list[0].name, "DELL U2720Q");
         assert!(!list[0].primary);
         // Turned 90°: its current mode's pixels, turned.
-        assert_eq!((list[0].x, list[0].y, list[0].width, list[0].height), (-1080, -200, 1080, 1920));
+        assert_eq!(
+            (list[0].x, list[0].y, list[0].width, list[0].height),
+            (-1080, -200, 1080, 1920)
+        );
         assert_eq!(list[1].id, "eDP-1");
         assert!(list[1].primary);
-        assert_eq!((list[1].width, list[1].height, list[1].scale), (2880, 1800, 2.0));
+        assert_eq!(
+            (list[1].width, list[1].height, list[1].scale),
+            (2880, 1800, 2.0)
+        );
     }
 
     #[test]
@@ -1526,8 +1605,12 @@ mod tests {
     #[test]
     fn only_a_missing_monitor_records_a_virtual_one() {
         // zbus's text for Mutter's answer on a computer with no monitor attached (#9).
-        assert!(no_monitor("org.freedesktop.DBus.Error.Failed: Unknown monitor"));
-        assert!(!no_monitor("org.freedesktop.DBus.Error.Failed: Session creation inhibited"));
+        assert!(no_monitor(
+            "org.freedesktop.DBus.Error.Failed: Unknown monitor"
+        ));
+        assert!(!no_monitor(
+            "org.freedesktop.DBus.Error.Failed: Session creation inhibited"
+        ));
         assert!(!no_monitor("org.freedesktop.DBus.Error.ServiceUnknown"));
     }
 
@@ -1537,7 +1620,13 @@ mod tests {
         let monitor = pipeline_args(42, None, fifo);
         assert_eq!(
             &monitor[..5],
-            ["-v", "pipewiresrc", "path=42", "always-copy=true", "do-timestamp=true"]
+            [
+                "-v",
+                "pipewiresrc",
+                "path=42",
+                "always-copy=true",
+                "do-timestamp=true"
+            ]
         );
         assert!(!monitor.iter().any(|arg| arg.contains("width=")));
         assert_eq!(monitor.last().unwrap(), "sync=false");
@@ -1558,7 +1647,9 @@ mod tests {
         ))
         .unwrap();
         let mut pokes = 0;
-        let size = frames.wait_ready(Duration::from_secs(5), || pokes += 1).unwrap();
+        let size = frames
+            .wait_ready(Duration::from_secs(5), || pokes += 1)
+            .unwrap();
         assert_eq!(size, (2, 2));
         assert!(pokes >= 2, "nudged while waiting: {pokes}");
         assert_eq!(frames.seq(), 1);
@@ -1568,8 +1659,13 @@ mod tests {
     fn a_virtual_monitor_whose_writer_exits_first_fails_at_once() {
         let mut frames = FrameStream::spawn(writer("exit 1")).unwrap();
         let started = Instant::now();
-        let error = frames.wait_ready(Duration::from_secs(5), || {}).unwrap_err();
-        assert!(error.to_string().contains("ended before its first frame"), "{error}");
+        let error = frames
+            .wait_ready(Duration::from_secs(5), || {})
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("ended before its first frame"),
+            "{error}"
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

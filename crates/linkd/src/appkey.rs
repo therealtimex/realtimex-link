@@ -140,14 +140,17 @@ pub fn of_pid(pid: u32) -> Option<String> {
         }
         let mut family = [0u16; 256];
         let mut length = family.len() as u32;
-        let packaged = GetPackageFamilyName(process, &mut length, family.as_mut_ptr()) == ERROR_SUCCESS;
+        let packaged =
+            GetPackageFamilyName(process, &mut length, family.as_mut_ptr()) == ERROR_SUCCESS;
         let key = if packaged && length > 1 {
             let name = String::from_utf16_lossy(&family[..length as usize - 1]);
             Some(format!("pkg:{name}"))
         } else {
             let mut path = [0u16; 1024];
             let mut size = path.len() as u32;
-            if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut size) != 0 {
+            if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut size)
+                != 0
+            {
                 let path = String::from_utf16_lossy(&path[..size as usize]);
                 Some(format!("exe:{}", path.to_lowercase()))
             } else {
@@ -169,7 +172,9 @@ pub fn of_pid(_pid: u32) -> Option<String> {
 #[cfg(windows)]
 pub fn elevated(pid: u32) -> Option<bool> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -212,7 +217,10 @@ mod tests {
     #[test]
     fn linux_keys_prefer_flatpak_snap_desktop_then_exe() {
         assert_eq!(
-            flatpak_name("[Application]\nname=org.gnome.Calculator\nruntime=x\n[Instance]\nname=no").as_deref(),
+            flatpak_name(
+                "[Application]\nname=org.gnome.Calculator\nruntime=x\n[Instance]\nname=no"
+            )
+            .as_deref(),
             Some("org.gnome.Calculator")
         );
         assert_eq!(flatpak_name("[Instance]\nname=x"), None);

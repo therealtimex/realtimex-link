@@ -232,7 +232,11 @@ mod tests {
     #[test]
     fn reopen_realtimex_goes_through_the_same_ordered_queue() {
         let mut choices = Choices::default();
-        assert_eq!(choices.shown(Field::Reopen), "", "hidden until the daemon says");
+        assert_eq!(
+            choices.shown(Field::Reopen),
+            "",
+            "hidden until the daemon says"
+        );
         let before = choices.edits();
         choices.status_of(before, Field::Reopen, "true");
         assert_eq!(choices.shown(Field::Reopen), "true");

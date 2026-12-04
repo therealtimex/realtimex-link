@@ -37,9 +37,9 @@ fn in_current_form(text: &str) -> bool {
     let names_realtimex = text
         .find("<key>AssociatedBundleIdentifiers</key>")
         .is_some_and(|at| {
-            text[at..].split_once("<string>").is_some_and(|(_, rest)| {
-                rest.starts_with(&format!("{ASSOCIATED_APP}</string>"))
-            })
+            text[at..]
+                .split_once("<string>")
+                .is_some_and(|(_, rest)| rest.starts_with(&format!("{ASSOCIATED_APP}</string>")))
         });
     names_realtimex && text.contains("<key>KeepAlive</key>")
 }
@@ -48,7 +48,12 @@ fn in_current_form(text: &str) -> bool {
 /// (launchd sets XPC_SERVICE_NAME to the job's label), and a LaunchAgent in today's form that
 /// starts this very executable (a build or a copy elsewhere never hands off to the installed one).
 #[cfg(any(target_os = "macos", test))]
-fn hands_off(xpc_service: Option<&str>, default_instance: bool, plist: Option<&str>, me: &Path) -> bool {
+fn hands_off(
+    xpc_service: Option<&str>,
+    default_instance: bool,
+    plist: Option<&str>,
+    me: &Path,
+) -> bool {
     if !default_instance || xpc_service == Some(LABEL) {
         return false;
     }
@@ -102,9 +107,16 @@ mod run {
             .join("Library/LaunchAgents")
             .join(format!("{LABEL}.plist"));
         let plist = std::fs::read_to_string(&plist_path).ok();
-        let Ok(me) = std::env::current_exe() else { return };
+        let Ok(me) = std::env::current_exe() else {
+            return;
+        };
         let xpc = std::env::var("XPC_SERVICE_NAME").ok();
-        if !super::hands_off(xpc.as_deref(), crate::api::is_default_instance(), plist.as_deref(), &me) {
+        if !super::hands_off(
+            xpc.as_deref(),
+            crate::api::is_default_instance(),
+            plist.as_deref(),
+            &me,
+        ) {
             return;
         }
         // SAFETY: getuid has no preconditions.
@@ -222,7 +234,12 @@ mod tests {
         let me = Path::new(PROGRAM);
         let plist = today(PROGRAM);
         assert!(hands_off(None, true, Some(&plist), me));
-        assert!(hands_off(Some("application.co.realtimex.ai.123"), true, Some(&plist), me));
+        assert!(hands_off(
+            Some("application.co.realtimex.ai.123"),
+            true,
+            Some(&plist),
+            me
+        ));
         // The job itself, another instance, no agent: as before.
         assert!(!hands_off(Some(LABEL), true, Some(&plist), me));
         assert!(!hands_off(None, false, Some(&plist), me));
@@ -233,17 +250,29 @@ mod tests {
         let oldest = plist.replace("co.realtimex.ai", "com.example");
         assert!(!hands_off(None, true, Some(&oldest), me));
         // A build or a copy elsewhere never hands off to the installed one.
-        assert!(!hands_off(None, true, Some(&plist), Path::new("/Users/a/link/target/debug/rtx-link")));
+        assert!(!hands_off(
+            None,
+            true,
+            Some(&plist),
+            Path::new("/Users/a/link/target/debug/rtx-link")
+        ));
         // XML escapes in the program are read back.
         let amp = "/Applications/R&D/rtx-link";
-        assert!(hands_off(None, true, Some(&today("/Applications/R&amp;D/rtx-link")), Path::new(amp)));
+        assert!(hands_off(
+            None,
+            true,
+            Some(&today("/Applications/R&amp;D/rtx-link")),
+            Path::new(amp)
+        ));
     }
 
     #[test]
     fn the_jobs_pid_comes_from_launchctl_print() {
         let running = "gui/501/ai.realtimex.link.agent = {\n\tactive count = 1\n\tpath = /Users/a/Library/LaunchAgents/ai.realtimex.link.agent.plist\n\tstate = running\n\n\tprogram = /Applications/RealTimeX Link.app/Contents/MacOS/rtx-link\n\tpid = 81234\n\timmediate reason = speculative\n}";
         assert_eq!(job_pid(running), Some(81234));
-        let waiting = running.replace("\tpid = 81234\n", "").replace("running", "not running");
+        let waiting = running
+            .replace("\tpid = 81234\n", "")
+            .replace("running", "not running");
         assert_eq!(job_pid(&waiting), None);
         assert_eq!(job_pid("\tpid = 1\n"), None);
         assert_eq!(job_pid(""), None);

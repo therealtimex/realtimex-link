@@ -130,7 +130,9 @@ fn start_log(args: &[String], data_dir: &std::path::Path, version: &str) {
         std::process::id(),
         logfile::process_name(parent),
         logfile::launched_by(arg_value(args, "--launched-by").as_deref()),
-        std::env::current_exe().map(|exe| exe.display().to_string()).unwrap_or_default(),
+        std::env::current_exe()
+            .map(|exe| exe.display().to_string())
+            .unwrap_or_default(),
         data_dir.display(),
     );
 }
@@ -139,8 +141,14 @@ fn start_log(args: &[String], data_dir: &std::path::Path, version: &str) {
 /// files) are closed in the processes it starts, so a long-lived rtx-control doesn't keep them.
 #[cfg(unix)]
 fn close_inherited_on_exec() {
-    let dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let fds: Vec<i32> = entries
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
         .filter(|fd| *fd > 2)
@@ -171,7 +179,9 @@ async fn run() {
     }
     // `install --check DESTINATION`: exit 0 when installing would replace what is there (nothing
     // or older), 11 when this version is installed, 10 when a newer one is. Nothing changes.
-    if args.first().map(String::as_str) == Some("install") && args.get(1).map(String::as_str) == Some("--check") {
+    if args.first().map(String::as_str) == Some("install")
+        && args.get(1).map(String::as_str) == Some("--check")
+    {
         let Some(destination) = args.get(2) else {
             print_line(json!({ "error": "usage: rtx-linkd install --check DESTINATION" }));
             std::process::exit(2);
@@ -183,7 +193,9 @@ async fn run() {
                     install::Installed::Same => (false, 11),
                     install::Installed::Newer => (false, 10),
                 };
-                print_line(json!({ "replace": replace, "installed": format!("{installed:?}").to_lowercase() }));
+                print_line(
+                    json!({ "replace": replace, "installed": format!("{installed:?}").to_lowercase() }),
+                );
                 std::process::exit(code);
             }
             Err(error) => {
@@ -221,7 +233,8 @@ async fn run() {
     #[cfg(target_os = "macos")]
     if let Some(fd) = supervised {
         let usable = data_dir == paths::default_data_dir()
-            && std::fs::symlink_metadata(&data_dir).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            && std::fs::symlink_metadata(&data_dir)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
             && data_dir.join("remote-host.db").is_file();
         if !usable {
             print_line(json!({

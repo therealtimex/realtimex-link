@@ -50,6 +50,10 @@ pub const DEFAULT_VIRTUAL_DISPLAYS: u32 = 1;
 const CONTROL_EXIT_CAPTURE_STALLED: i32 = 75;
 /// How long an exited helper (its stdout closed) may take to be reaped before it is killed.
 const EXIT_REAP: Duration = Duration::from_secs(2);
+/// The codes of a request the helper didn't answer in time, and of one failed because its helper
+/// was ended for not working (realtimex-link#17): the computer is there, its screen didn't start.
+pub const HELPER_TIMEOUT: &str = "helper-timeout";
+pub const HELPER_RESTARTED: &str = "helper-restarted";
 
 /// realtimex-link#17: when a running helper counts as wedged. On usa-dgx-01 one kept answering
 /// screenshots while every live view stayed on "Connecting…", so the check covers the views too.
@@ -432,6 +436,10 @@ pub struct Backend {
     /// Virtual displays a headless GNOME Wayland session records, told to each new session.
     virtual_displays: std::sync::atomic::AtomicU32,
     health: Mutex<HealthLimits>,
+    /// Helpers being ended (realtimex-link#17 QA): a new one starts only once they are gone. A
+    /// stopped helper still holds its desktop session (GNOME's screen cast), and a helper started
+    /// next to it gets "Unknown stream" for every frame.
+    ending: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Backend {
@@ -452,6 +460,7 @@ impl Backend {
             stdin: tokio::sync::Mutex::new(None),
             virtual_displays: std::sync::atomic::AtomicU32::new(DEFAULT_VIRTUAL_DISPLAYS),
             health: Mutex::new(HealthLimits::default()),
+            ending: Mutex::new(Vec::new()),
         });
         Self::spawn_idle_watch(&backend);
         backend
@@ -462,7 +471,10 @@ impl Backend {
     }
 
     fn limits(&self) -> HealthLimits {
-        self.health.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     #[cfg(test)]
@@ -586,6 +598,12 @@ impl Backend {
                 detected.reason.unwrap_or_default(),
             ));
         };
+        // Wait (bounded by their own SIGKILL) for helpers being ended to be gone.
+        let ending: Vec<_> =
+            std::mem::take(&mut *self.ending.lock().unwrap_or_else(|p| p.into_inner()));
+        for handle in ending {
+            let _ = tokio::time::timeout(EXIT_REAP * 3, handle).await;
+        }
         let file = FileStamp::of(&binary);
         let spawned = crate::helper::spawn(&binary, || {
             Self::spawn_helper(&binary).map_err(|error| std::io::Error::other(error.message))
@@ -603,6 +621,8 @@ impl Backend {
         if let Some(session) = session {
             self.follow_console(generation, session);
         }
+        // The last stderr line in a kill's diagnostics is this helper's, never an earlier one's.
+        self.inner().last_stderr = None;
         if let Some(stderr) = stderr {
             let weak = Arc::downgrade(self);
             tokio::spawn(async move {
@@ -614,7 +634,9 @@ impl Backend {
                     }
                     logln!("[remote-control] helper: {line}");
                     if let Some(backend) = weak.upgrade() {
-                        backend.inner().last_stderr = Some(line.chars().take(300).collect());
+                        if backend.generation.load(Ordering::SeqCst) == generation {
+                            backend.inner().last_stderr = Some(line.chars().take(300).collect());
+                        }
                     }
                 }
             });
@@ -674,7 +696,9 @@ impl Backend {
                     return;
                 };
                 tokio::time::sleep(limits.interval).await;
-                let Some(backend) = weak.upgrade() else { return };
+                let Some(backend) = weak.upgrade() else {
+                    return;
+                };
                 if backend.generation_running() != Some(generation) {
                     return;
                 }
@@ -699,7 +723,9 @@ impl Backend {
                     // Any other answer is an answer: an older helper says `unknown op`.
                     other => {
                         backend.inner().missed = 0;
-                        if let Some(reason) = other.ok().and_then(|reply| view_problem(&reply, &limits)) {
+                        if let Some(reason) =
+                            other.ok().and_then(|reply| view_problem(&reply, &limits))
+                        {
                             backend.end_wedged(generation, &reason);
                             return;
                         }
@@ -741,18 +767,26 @@ impl Backend {
             .unwrap_or_else(|p| p.into_inner())
             .drain()
         {
-            let _ = reply.send(Err(ApiError::new(502, message.clone())));
+            // Its own code: RealTimeX tells "the screen didn't start" from "offline" by it.
+            let _ = reply.send(Err(ApiError::coded(502, HELPER_RESTARTED, message.clone())));
         }
         for session in peers {
             self.emit(json!({ "event": "peer_state", "session": session, "state": "closed" }));
         }
         running.child.terminate();
-        tokio::spawn(async move {
-            if tokio::time::timeout(EXIT_REAP, running.child.wait()).await.is_err() {
+        let gone = tokio::spawn(async move {
+            if tokio::time::timeout(EXIT_REAP, running.child.wait())
+                .await
+                .is_err()
+            {
                 running.child.start_kill();
                 let _ = running.child.wait().await;
             }
         });
+        self.ending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(gone);
     }
 
     /// The `helper` object of the status answers (realtimex-link#17): whether it runs, answers,
@@ -968,7 +1002,11 @@ impl Backend {
                     // A request cut off halfway leaves the helper's input unreadable: retire it.
                     self.end_wedged(cut, "stdin-blocked");
                 }
-                Err(ApiError::new(504, format!("Remote Control {op} timed out")))
+                Err(ApiError::coded(
+                    504,
+                    HELPER_TIMEOUT,
+                    format!("Remote Control {op} timed out"),
+                ))
             }
         }
     }
@@ -1167,7 +1205,9 @@ impl Backend {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(CONSOLE_CHECK).await;
-                let Some(backend) = weak.upgrade() else { return };
+                let Some(backend) = weak.upgrade() else {
+                    return;
+                };
                 let current = backend.inner().running.as_ref().map(|r| r.generation);
                 if current != Some(generation) {
                     return;
@@ -1251,7 +1291,11 @@ fn diagnostics(spawned: &Spawned, last_stderr: Option<&str>) -> String {
         spawned.binary.display(),
         FileStamp::describe(spawned.file),
         FileStamp::describe(now),
-        if now != spawned.file { " (REPLACED)" } else { "" },
+        if now != spawned.file {
+            " (REPLACED)"
+        } else {
+            ""
+        },
     );
     #[cfg(target_os = "linux")]
     if let Some(pid) = spawned.pid {
@@ -1324,14 +1368,28 @@ mod tests {
 
     #[test]
     fn no_session_bridge_is_its_own_code_and_other_start_failures_stay_unavailable() {
-        let error = helper_did_not_start(std::io::Error::other(crate::unattended::NO_SESSION_BRIDGE));
-        assert_eq!((error.status, error.code_or_status()), (503, "no-session-bridge".into()));
+        let error =
+            helper_did_not_start(std::io::Error::other(crate::unattended::NO_SESSION_BRIDGE));
+        assert_eq!(
+            (error.status, error.code_or_status()),
+            (503, "no-session-bridge".into())
+        );
         let body = error.body();
         assert_eq!(body["retry"], "after");
-        assert!(body["suggestion"].as_str().unwrap().contains("isn't available on this computer right now"));
-        let other = helper_did_not_start(std::io::Error::other("the session's bridge didn't start the helper"));
-        assert_eq!((other.status, other.code_or_status()), (502, "unavailable".into()));
-        assert!(other.message.starts_with("Remote Control helper did not start: "));
+        assert!(body["suggestion"]
+            .as_str()
+            .unwrap()
+            .contains("isn't available on this computer right now"));
+        let other = helper_did_not_start(std::io::Error::other(
+            "the session's bridge didn't start the helper",
+        ));
+        assert_eq!(
+            (other.status, other.code_or_status()),
+            (502, "unavailable".into())
+        );
+        assert!(other
+            .message
+            .starts_with("Remote Control helper did not start: "));
     }
 
     /// Elsewhere than macOS under the supervisor, a detected helper is available.
@@ -1348,12 +1406,16 @@ mod tests {
             reason: Some("not installed".into()),
             code: None,
         });
-        assert_eq!(missing.availability(), (false, Some("not installed".into())));
+        assert_eq!(
+            missing.availability(),
+            (false, Some("not installed".into()))
+        );
     }
 
     #[test]
     fn helper_failures_answer_with_the_status_of_their_code() {
-        let failed = |code: &str| helper_error(&json!({ "ok": false, "error": "no", "code": code }), "x");
+        let failed =
+            |code: &str| helper_error(&json!({ "ok": false, "error": "no", "code": code }), "x");
         assert_eq!(failed("display-not-found").status, 404);
         assert_eq!(failed("window-not-found").status, 404);
         assert_eq!(failed("unsupported").status, 501);
@@ -1361,7 +1423,10 @@ mod tests {
         assert_eq!(failed("input-blocked").status, 409);
         assert_eq!(failed("focus-refused").status, 409);
         let uncoded = helper_error(&json!({ "ok": false, "error": "it broke" }), "x");
-        assert_eq!((uncoded.status, uncoded.code_or_status()), (502, "unavailable".into()));
+        assert_eq!(
+            (uncoded.status, uncoded.code_or_status()),
+            (502, "unavailable".into())
+        );
     }
 
     /// A stand-in for rtx-control: answers every request, and exits with rtx-control's stall
@@ -1545,7 +1610,10 @@ done
         assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
         let reason = ended_for(&backend).await;
         assert!(
-            matches!(reason.as_deref(), Some("stdin-blocked") | Some("unresponsive")),
+            matches!(
+                reason.as_deref(),
+                Some("stdin-blocked") | Some("unresponsive")
+            ),
             "{reason:?}"
         );
         assert!(backend.pending.lock().unwrap().is_empty());
@@ -1559,9 +1627,60 @@ done
     async fn an_unanswered_offer_ends_the_helper() {
         let dir = tempfile::tempdir().unwrap();
         let backend = backend_with(dir.path(), r#"{"id":ID,"ok":true,"peers":[]}"#).await;
-        let error = backend.call("peer_offer", json!({ "sdp": "v=0" })).await.unwrap_err();
+        let error = backend
+            .call("peer_offer", json!({ "sdp": "v=0" }))
+            .await
+            .unwrap_err();
         assert_eq!(error.status, 504, "{}", error.message);
+        assert_eq!(error.code.as_deref(), Some(HELPER_TIMEOUT));
         assert_eq!(ended_for(&backend).await.as_deref(), Some("offer-timeout"));
+    }
+
+    /// QA of !24: a stopped helper still holds its desktop session. Ending it resumes it so its
+    /// SIGTERM acts, and the next helper starts only once it is gone (not 5 ms after the kill).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_helper_is_gone_before_the_next_one_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rtx-control");
+        let log = dir.path().join("spawns");
+        let script = format!(
+            r#"#!/bin/sh
+echo "started $$" >> '{log}'
+trap 'sleep 0.3; echo "exited $$" >> "{log}"; exit 0' TERM
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  printf '{{"id":%s,"ok":true,"peers":[]}}\n' "$id"
+done
+"#,
+            log = log.display(),
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = Backend::with_detected(Detected {
+            binary: Some(path),
+            reason: None,
+            code: None,
+        });
+        backend.set_health_limits(quick_limits());
+        backend.call("screenshot", json!({})).await.unwrap();
+        let pid = backend.helper_state()["pid"].as_u64().unwrap();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGSTOP);
+        }
+        assert_eq!(ended_for(&backend).await.as_deref(), Some("unresponsive"));
+        backend.call("screenshot", json!({})).await.unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], format!("started {pid}"), "{lines:?}");
+        assert_eq!(lines[1], format!("exited {pid}"), "{lines:?}");
+        assert!(lines[2].starts_with("started "), "{lines:?}");
+        backend.dispose();
     }
 
     #[cfg(unix)]
@@ -1575,7 +1694,10 @@ done
         .await;
         // Starts the helper; its first health check may end it before this is answered.
         let _ = backend.call("screenshot", json!({})).await;
-        assert_eq!(ended_for(&backend).await.as_deref(), Some("view-not-connected (live view 1)"));
+        assert_eq!(
+            ended_for(&backend).await.as_deref(),
+            Some("view-not-connected (live view 1)")
+        );
     }
 
     #[cfg(unix)]
@@ -1589,7 +1711,10 @@ done
         .await;
         // Starts the helper; its first health check may end it before this is answered.
         let _ = backend.call("screenshot", json!({})).await;
-        assert_eq!(ended_for(&backend).await.as_deref(), Some("view-no-frames (live view 2)"));
+        assert_eq!(
+            ended_for(&backend).await.as_deref(),
+            Some("view-no-frames (live view 2)")
+        );
     }
 
     /// Healthy views, or an older helper without `health` (`unknown op`): it keeps running, and
@@ -1623,11 +1748,15 @@ done
         assert_eq!(views(json!([])), None);
         // Connected, no frame answered yet: counted from when it connected.
         assert_eq!(
-            views(json!([{ "session": 4, "connected": true, "connectedMs": 21000, "frameAgeMs": null }])),
+            views(
+                json!([{ "session": 4, "connected": true, "connectedMs": 21000, "frameAgeMs": null }])
+            ),
             Some("view-no-frames (live view 4)".into())
         );
         assert_eq!(
-            views(json!([{ "session": 4, "connected": true, "connectedMs": 5000, "frameAgeMs": null }])),
+            views(
+                json!([{ "session": 4, "connected": true, "connectedMs": 5000, "frameAgeMs": null }])
+            ),
             None
         );
         assert_eq!(
@@ -1635,6 +1764,9 @@ done
             None
         );
         // An older helper's `unknown op` has no views: nothing to judge.
-        assert_eq!(view_problem(&json!({ "error": "unknown op" }), &limits), None);
+        assert_eq!(
+            view_problem(&json!({ "error": "unknown op" }), &limits),
+            None
+        );
     }
 }
