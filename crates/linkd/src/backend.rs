@@ -50,6 +50,60 @@ pub const DEFAULT_VIRTUAL_DISPLAYS: u32 = 1;
 const CONTROL_EXIT_CAPTURE_STALLED: i32 = 75;
 /// How long an exited helper (its stdout closed) may take to be reaped before it is killed.
 const EXIT_REAP: Duration = Duration::from_secs(2);
+/// The codes of a request the helper didn't answer in time, and of one failed because its helper
+/// was ended for not working (realtimex-link#17): the computer is there, its screen didn't start.
+pub const HELPER_TIMEOUT: &str = "helper-timeout";
+pub const HELPER_RESTARTED: &str = "helper-restarted";
+
+/// A request failed because the helper didn't answer or was ended: asking it again now waits
+/// for the same helper again.
+pub fn helper_failed(error: &ApiError) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some(HELPER_TIMEOUT) | Some(HELPER_RESTARTED)
+    )
+}
+
+/// realtimex-link#17: when a running helper counts as wedged. On usa-dgx-01 one kept answering
+/// screenshots while every live view stayed on "Connecting…", so the check covers the views too.
+/// Every rule ends the helper (SIGTERM, then SIGKILL after EXIT_REAP); the next request starts a
+/// new one.
+#[derive(Clone, Debug)]
+pub struct HealthLimits {
+    /// How often `health` is asked while a helper runs.
+    pub interval: Duration,
+    /// How long one `health` may take before it counts as missed.
+    pub timeout: Duration,
+    /// Missed `health` checks in a row that end it (`unresponsive`).
+    pub misses: u32,
+    /// A `peer_offer` unanswered this long ends it (`offer-timeout`).
+    pub offer: Duration,
+    /// Any other request (`start`, `displays`, …) unanswered this long fails `helper-timeout`.
+    pub request: Duration,
+    /// A live view neither connected nor closed this long after its offer (`view-not-connected`).
+    pub connect: Duration,
+    /// A connected live view whose frame request went unanswered this long (`view-no-frames`).
+    pub frames: Duration,
+    /// Live-view captures failing for an unknown reason this long, across views, and still
+    /// failing (`capture-failing`): shorter than the viewer's own 20 s, which closes its view.
+    pub capture: Duration,
+}
+
+impl Default for HealthLimits {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+            misses: 2,
+            offer: REQUEST_TIMEOUT,
+            request: REQUEST_TIMEOUT,
+            // The helper's own CONNECT_TIMEOUT (30 s) and 15 s more.
+            connect: Duration::from_secs(45),
+            frames: Duration::from_secs(20),
+            capture: Duration::from_secs(15),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Detected {
@@ -327,6 +381,46 @@ type Pending = HashMap<u64, oneshot::Sender<Result<Value, ApiError>>>;
 struct Running {
     child: crate::helper::Child,
     generation: u64,
+    spawned: Spawned,
+}
+
+/// What the helper was when it started, to compare with when it is ended (realtimex-link#17:
+/// "was its binary replaced under it?").
+struct Spawned {
+    at: Instant,
+    pid: Option<u32>,
+    binary: PathBuf,
+    file: Option<FileStamp>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<u64>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            size: meta.len(),
+            modified: meta
+                .modified()
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|since| since.as_secs()),
+        })
+    }
+
+    fn describe(stamp: Option<Self>) -> String {
+        match stamp {
+            Some(Self { size, modified }) => format!(
+                "size={size} mtime={}",
+                modified.map_or("?".to_string(), |at| at.to_string())
+            ),
+            None => "missing".to_string(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -338,6 +432,16 @@ struct Inner {
     last_stderr: Option<String>,
     idle_deadline: Option<Instant>,
     last_permissions_granted: Option<bool>,
+    /// `health` checks missed in a row by the running helper.
+    missed: u32,
+    /// Helpers ended because they stopped working, and the last one: (when, why).
+    restarts: u64,
+    last_restart: Option<(String, String)>,
+    /// Helpers being ended (realtimex-link#17 QA), each true once its process is gone. Set in the
+    /// same step that takes `running`, and kept until gone: a new helper starts only after them.
+    /// A stopped helper still holds its desktop session (GNOME's screen cast), and a helper
+    /// started next to it gets "Unknown stream" for every frame.
+    retiring: Vec<tokio::sync::watch::Receiver<bool>>,
 }
 
 pub struct Backend {
@@ -352,6 +456,10 @@ pub struct Backend {
     stdin: tokio::sync::Mutex<Option<(u64, crate::helper::Writer)>>,
     /// Virtual displays a headless GNOME Wayland session records, told to each new session.
     virtual_displays: std::sync::atomic::AtomicU32,
+    health: Mutex<HealthLimits>,
+    /// Tests: end_wedged waits here (reached, then released) after taking `running`.
+    #[cfg(test)]
+    retire_pause: Mutex<Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>>,
 }
 
 impl Backend {
@@ -371,6 +479,9 @@ impl Backend {
             start_lock: tokio::sync::Mutex::new(()),
             stdin: tokio::sync::Mutex::new(None),
             virtual_displays: std::sync::atomic::AtomicU32::new(DEFAULT_VIRTUAL_DISPLAYS),
+            health: Mutex::new(HealthLimits::default()),
+            #[cfg(test)]
+            retire_pause: Mutex::new(None),
         });
         Self::spawn_idle_watch(&backend);
         backend
@@ -378,6 +489,15 @@ impl Backend {
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn limits(&self) -> HealthLimits {
+        self.health.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_health_limits(&self, limits: HealthLimits) {
+        *self.health.lock().unwrap_or_else(|p| p.into_inner()) = limits;
     }
 
     /// Stop the session after IDLE_STOP without requests, unless a live view is open.
@@ -428,6 +548,10 @@ impl Backend {
         }
         if event.get("event").and_then(Value::as_str) == Some("peer_state") {
             if let Some(session) = event.get("session").and_then(Value::as_u64) {
+                logln!(
+                    "[remote-control] live view {session}: {}",
+                    event.get("state").and_then(Value::as_str).unwrap_or("?")
+                );
                 let mut inner = self.inner();
                 if event.get("state").and_then(Value::as_str) == Some("closed") {
                     inner.open_peers.remove(&session);
@@ -492,6 +616,20 @@ impl Backend {
                 detected.reason.unwrap_or_default(),
             ));
         };
+        // Wait (bounded: their reaper SIGKILLs at EXIT_REAP) for helpers being ended to be gone.
+        // The fences stay in `inner` until then, so a waiter that is cancelled leaves them for
+        // the next one.
+        let fences: Vec<_> = {
+            let mut inner = self.inner();
+            inner
+                .retiring
+                .retain(|fence| !*fence.borrow() && fence.has_changed().is_ok());
+            inner.retiring.clone()
+        };
+        for mut fence in fences {
+            let _ = tokio::time::timeout(EXIT_REAP * 3, fence.wait_for(|gone| *gone)).await;
+        }
+        let file = FileStamp::of(&binary);
         let spawned = crate::helper::spawn(&binary, || {
             Self::spawn_helper(&binary).map_err(|error| std::io::Error::other(error.message))
         })
@@ -508,6 +646,8 @@ impl Backend {
         if let Some(session) = session {
             self.follow_console(generation, session);
         }
+        // The last stderr line in a kill's diagnostics is this helper's, never an earlier one's.
+        self.inner().last_stderr = None;
         if let Some(stderr) = stderr {
             let weak = Arc::downgrade(self);
             tokio::spawn(async move {
@@ -517,9 +657,11 @@ impl Backend {
                     if line.is_empty() {
                         continue;
                     }
-                    eprintln!("[remote-control] helper: {line}");
+                    logln!("[remote-control] helper: {line}");
                     if let Some(backend) = weak.upgrade() {
-                        backend.inner().last_stderr = Some(line.chars().take(300).collect());
+                        if backend.generation.load(Ordering::SeqCst) == generation {
+                            backend.inner().last_stderr = Some(line.chars().take(300).collect());
+                        }
                     }
                 }
             });
@@ -537,9 +679,161 @@ impl Backend {
                 backend.on_exit(generation);
             }
         });
-        self.inner().running = Some(Running { child, generation });
+        let pid = child.pid();
+        logln!(
+            "[remote-control] helper started: pid={} binary={} {}",
+            pid.map_or("?".to_string(), |pid| pid.to_string()),
+            binary.display(),
+            FileStamp::describe(file),
+        );
+        {
+            let mut inner = self.inner();
+            inner.missed = 0;
+            inner.running = Some(Running {
+                child,
+                generation,
+                spawned: Spawned {
+                    at: Instant::now(),
+                    pid,
+                    binary: binary.clone(),
+                    file,
+                },
+            });
+        }
         *stdin_slot = Some((generation, stdin));
+        self.watch_health(generation);
         Ok(())
+    }
+
+    /// The running helper's generation, if one runs.
+    fn generation_running(&self) -> Option<u64> {
+        self.inner().running.as_ref().map(|r| r.generation)
+    }
+
+    /// Ask the helper `generation` for `health` every interval while it runs (realtimex-link#17),
+    /// and end it when one of HealthLimits' rules says it is wedged. The checks never start a
+    /// helper or a session and never count as use: an idle session still stops after IDLE_STOP.
+    fn watch_health(self: &Arc<Self>, generation: u64) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(limits) = weak.upgrade().map(|backend| backend.limits()) else {
+                    return;
+                };
+                tokio::time::sleep(limits.interval).await;
+                let Some(backend) = weak.upgrade() else { return };
+                if backend.generation_running() != Some(generation) {
+                    return;
+                }
+                let asked = backend
+                    .send_line(Some(generation), "health", &json!({}), limits.timeout)
+                    .await;
+                match asked {
+                    Err(error) if error.status == 504 => {
+                        let missed = {
+                            let mut inner = backend.inner();
+                            inner.missed += 1;
+                            inner.missed
+                        };
+                        logln!("[remote-control] helper didn't answer its health check ({missed} in a row)");
+                        if missed >= limits.misses {
+                            backend.end_wedged(generation, "unresponsive");
+                            return;
+                        }
+                    }
+                    // Gone: on_exit has it.
+                    Err(error) if error.status == 502 && error.message.contains("exited") => return,
+                    // Any other answer is an answer: an older helper says `unknown op`.
+                    other => {
+                        backend.inner().missed = 0;
+                        if let Some(reason) = other.ok().and_then(|reply| view_problem(&reply, &limits)) {
+                            backend.end_wedged(generation, &reason);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// End the helper `generation` because it stopped working (realtimex-link#17): say why, with
+    /// what it looked like, fail its requests and close its live views at once (each viewer
+    /// sees its view end and can start another, which starts a new helper).
+    fn end_wedged(&self, generation: u64, reason: &str) {
+        let (gone, running, peers, last_stderr) = {
+            let mut inner = self.inner();
+            if inner.running.as_ref().map(|r| r.generation) != Some(generation) {
+                return;
+            }
+            inner.started = false;
+            inner.idle_deadline = None;
+            inner.missed = 0;
+            inner.restarts += 1;
+            inner.last_restart = Some((crate::util::iso_now(), reason.to_string()));
+            // The fence is up in the same step that takes `running`: no replacement can start
+            // between the two.
+            let (gone, fence) = tokio::sync::watch::channel(false);
+            inner.retiring.push(fence);
+            (
+                gone,
+                inner.running.take(),
+                inner.open_peers.drain().collect::<Vec<_>>(),
+                inner.last_stderr.clone(),
+            )
+        };
+        let Some(mut running) = running else { return };
+        #[cfg(test)]
+        if let Some(pause) = self
+            .retire_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            pause.0.wait();
+            pause.1.wait();
+        }
+        logln!(
+            "[remote-control] ending the helper: {reason}; {}",
+            diagnostics(&running.spawned, last_stderr.as_deref())
+        );
+        let message = format!("Remote Control helper stopped working ({reason}) and was ended");
+        for (_, reply) in self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+        {
+            // Its own code: RealTimeX tells "the screen didn't start" from "offline" by it.
+            let _ = reply.send(Err(ApiError::coded(502, HELPER_RESTARTED, message.clone())));
+        }
+        for session in peers {
+            self.emit(json!({ "event": "peer_state", "session": session, "state": "closed" }));
+        }
+        running.child.terminate();
+        tokio::spawn(async move {
+            if tokio::time::timeout(EXIT_REAP, running.child.wait()).await.is_err() {
+                running.child.start_kill();
+                let _ = running.child.wait().await;
+            }
+            let _ = gone.send(true);
+        });
+    }
+
+    /// The `helper` object of the status answers (realtimex-link#17): whether it runs, answers,
+    /// and how often it was ended for not working.
+    pub fn helper_state(&self) -> Value {
+        let inner = self.inner();
+        let state = match &inner.running {
+            None => "stopped",
+            Some(_) if inner.missed > 0 => "unresponsive",
+            Some(_) => "running",
+        };
+        json!({
+            "state": state,
+            "pid": inner.running.as_ref().and_then(|r| r.spawned.pid),
+            "restarts": inner.restarts,
+            "lastRestart": inner.last_restart.as_ref().map(|(at, reason)| json!({ "at": at, "reason": reason })),
+        })
     }
 
     fn on_line(&self, line: &str) {
@@ -605,7 +899,13 @@ impl Backend {
     }
 
     async fn send(self: &Arc<Self>, op: &str, params: &Value) -> Result<Value, ApiError> {
-        self.send_within(op, params, REQUEST_TIMEOUT).await
+        let limits = self.limits();
+        let timeout = if op == "peer_offer" {
+            limits.offer
+        } else {
+            limits.request
+        };
+        self.send_within(op, params, timeout).await
     }
 
     /// One op of the long-lived helper without starting a capture or input session (the
@@ -635,6 +935,43 @@ impl Backend {
         timeout: Duration,
     ) -> Result<Value, ApiError> {
         self.ensure_child().await?;
+        let generation = self.generation_running();
+        let asked = Instant::now();
+        let result = self.send_line(None, op, params, timeout).await;
+        if op == "peer_offer" {
+            match &result {
+                Ok(answer) => logln!(
+                    "[remote-control] live view {}: offer answered in {} ms",
+                    answer.get("session").and_then(Value::as_u64).unwrap_or(0),
+                    asked.elapsed().as_millis()
+                ),
+                Err(error) => logln!(
+                    "[remote-control] live view offer failed after {} ms: {}",
+                    asked.elapsed().as_millis(),
+                    error.message
+                ),
+            }
+        }
+        // realtimex-link#17: a live view's offer the helper never answers means it is wedged.
+        if op == "peer_offer" {
+            if let (Err(error), Some(generation)) = (&result, generation) {
+                if error.status == 504 {
+                    self.end_wedged(generation, "offer-timeout");
+                }
+            }
+        }
+        result
+    }
+
+    /// Write one request to the running helper (only to generation `only`, when given: never to
+    /// a newer one) and wait `timeout` for its answer. Never starts a helper.
+    async fn send_line(
+        &self,
+        only: Option<u64>,
+        op: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Value, ApiError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut line = Map::new();
         line.insert("id".into(), json!(id));
@@ -657,29 +994,50 @@ impl Backend {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, reply);
-        let written = match self.stdin.lock().await.as_mut() {
-            // Flushed: under the service the pipe is an async file that buffers writes.
-            Some((_, stdin)) => {
-                stdin.write_all(text.as_bytes()).await.is_ok() && stdin.flush().await.is_ok()
+        // realtimex-link#17 review: the deadline covers the stdin lock and the write too. A helper
+        // that stops reading fills its pipe, and a write that waited forever would keep the
+        // health check from ever timing out. `writing`: the generation a write started on and
+        // hadn't finished, when the deadline came.
+        let writing = std::sync::atomic::AtomicU64::new(0);
+        let work = async {
+            let written = match self.stdin.lock().await.as_mut() {
+                Some((generation, _)) if only.is_some_and(|only| only != *generation) => false,
+                // Flushed: under the service the pipe is an async file that buffers writes.
+                Some((generation, stdin)) => {
+                    writing.store(*generation, Ordering::SeqCst);
+                    let done = stdin.write_all(text.as_bytes()).await.is_ok()
+                        && stdin.flush().await.is_ok();
+                    writing.store(0, Ordering::SeqCst);
+                    done
+                }
+                None => false,
+            };
+            if !written {
+                return Err(ApiError::new(502, "Remote Control helper exited"));
             }
-            None => false,
+            answer
+                .await
+                .unwrap_or_else(|_| Err(ApiError::new(502, "Remote Control helper exited")))
         };
-        if !written {
-            self.pending
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
-            return Err(ApiError::new(502, "Remote Control helper exited"));
-        }
-        match tokio::time::timeout(timeout, answer).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ApiError::new(502, "Remote Control helper exited")),
+        let result = tokio::time::timeout(timeout, work).await;
+        // Whatever happened, this request no longer waits for an answer.
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        match result {
+            Ok(result) => result,
             Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&id);
-                Err(ApiError::new(504, format!("Remote Control {op} timed out")))
+                let cut = writing.load(Ordering::SeqCst);
+                if cut != 0 {
+                    // A request cut off halfway leaves the helper's input unreadable: retire it.
+                    self.end_wedged(cut, "stdin-blocked");
+                }
+                Err(ApiError::coded(
+                    504,
+                    HELPER_TIMEOUT,
+                    format!("Remote Control {op} timed out"),
+                ))
             }
         }
     }
@@ -745,14 +1103,14 @@ impl Backend {
             return json!({ "available": false, "reason": reason });
         }
         if self.inner().running.is_none() {
-            return json!({ "available": true, "backend": "rtx-control", "active": false });
+            return json!({ "available": true, "backend": "rtx-control", "active": false, "helper": self.helper_state() });
         }
         match self.send("status", &json!({})).await {
             Ok(result) => {
-                json!({ "available": true, "backend": "rtx-control", "active": result.get("active"), "size": result.get("size") })
+                json!({ "available": true, "backend": "rtx-control", "active": result.get("active"), "size": result.get("size"), "helper": self.helper_state() })
             }
             Err(error) => {
-                json!({ "available": true, "backend": "rtx-control", "active": false, "error": error.message })
+                json!({ "available": true, "backend": "rtx-control", "active": false, "error": error.message, "helper": self.helper_state() })
             }
         }
     }
@@ -884,7 +1242,7 @@ impl Backend {
                     return;
                 }
                 if crate::helper::console_session() != Some(session) {
-                    eprintln!("[remote-control] another session has the console: ending the helper");
+                    logln!("[remote-control] another session has the console: ending the helper");
                     backend.dispose();
                     return;
                 }
@@ -926,11 +1284,96 @@ async fn report_exit(mut child: crate::helper::Child) {
     };
     if let Some(code) = code {
         if code == CONTROL_EXIT_CAPTURE_STALLED {
-            eprintln!(
+            logln!(
                 "[remote-control] helper exited: its screen capture stalled; the next request starts a new one"
             );
         }
     }
+}
+
+/// Which of HealthLimits' view rules a `health` answer breaks, if any (realtimex-link#17).
+fn view_problem(reply: &Value, limits: &HealthLimits) -> Option<String> {
+    let ms = |view: &Value, field: &str| view.get(field).and_then(Value::as_u64);
+    // Across views: a viewer that closes its view at 20 s and opens another doesn't reset it.
+    if let Some(failing) = reply.get("captureFailing").filter(|v| v.is_object()) {
+        let limit = limits.capture.as_millis() as u64;
+        if ms(failing, "forMs").is_some_and(|ms| ms > limit)
+            && ms(failing, "lastMs").is_some_and(|ms| ms < limit)
+        {
+            return Some("capture-failing".into());
+        }
+    }
+    for view in reply.get("peers").and_then(Value::as_array)? {
+        let session = ms(view, "session").unwrap_or(0);
+        if view.get("connected") == Some(&Value::Bool(true)) {
+            // No frame answered yet: since it connected.
+            let quiet = ms(view, "frameAgeMs").or_else(|| ms(view, "connectedMs"));
+            if quiet.is_some_and(|quiet| quiet > limits.frames.as_millis() as u64) {
+                return Some(format!("view-no-frames (live view {session})"));
+            }
+        } else if ms(view, "ageMs").is_some_and(|age| age > limits.connect.as_millis() as u64) {
+            return Some(format!("view-not-connected (live view {session})"));
+        }
+    }
+    None
+}
+
+/// What an ended helper looked like (realtimex-link#17): how long it ran, its binary then and
+/// now, its last stderr line and, on Linux, its threads and open files.
+fn diagnostics(spawned: &Spawned, last_stderr: Option<&str>) -> String {
+    let now = FileStamp::of(&spawned.binary);
+    let mut text = format!(
+        "pid={} uptime={}s binary={} at start {}, now {}{}",
+        spawned.pid.map_or("?".to_string(), |pid| pid.to_string()),
+        spawned.at.elapsed().as_secs(),
+        spawned.binary.display(),
+        FileStamp::describe(spawned.file),
+        FileStamp::describe(now),
+        if now != spawned.file { " (REPLACED)" } else { "" },
+    );
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = spawned.pid {
+        text.push_str(&linux_process_state(pid));
+    }
+    if let Some(line) = last_stderr {
+        text.push_str(&format!("; last stderr: {line}"));
+    }
+    text
+}
+
+/// Threads by where each waits (`wchan`) and open files, deleted ones counted apart.
+#[cfg(target_os = "linux")]
+fn linux_process_state(pid: u32) -> String {
+    let mut waits: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let tasks = format!("/proc/{pid}/task");
+    if let Ok(entries) = std::fs::read_dir(&tasks) {
+        for entry in entries.flatten() {
+            let wchan = std::fs::read_to_string(entry.path().join("wchan"))
+                .map(|w| w.trim().to_string())
+                .ok()
+                .filter(|w| !w.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            *waits.entry(wchan).or_default() += 1;
+        }
+    }
+    let threads: usize = waits.values().sum();
+    let waits = waits
+        .iter()
+        .map(|(wchan, count)| format!("{wchan}x{count}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (mut fds, mut deleted) = (0, 0);
+    if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        for entry in entries.flatten() {
+            fds += 1;
+            if std::fs::read_link(entry.path())
+                .is_ok_and(|target| target.to_string_lossy().ends_with("(deleted)"))
+            {
+                deleted += 1;
+            }
+        }
+    }
+    format!(" threads={threads} [{waits}] fds={fds} deleted_fds={deleted}")
 }
 
 fn session_closed(message: &str) -> bool {
@@ -1052,5 +1495,384 @@ done
         assert!(backend.started());
         let spawns = std::fs::read_to_string(dir.path().join("spawns")).unwrap();
         assert_eq!(spawns.lines().count(), 2, "{spawns}");
+    }
+
+    /// A stand-in for rtx-control (realtimex-link#17) whose `health` answer is `health` (a JSON
+    /// line with `ID` for the id; empty: no answer at all) and which never answers `peer_offer`.
+    #[cfg(unix)]
+    fn health_helper(dir: &Path, health: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("rtx-control");
+        let health = if health.is_empty() {
+            ":".to_string()
+        } else {
+            format!("printf '%s\\n' '{}' | sed \"s/ID/$id/\"", health)
+        };
+        let script = format!(
+            r#"#!/bin/sh
+echo started >> '{spawns}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"op":"health"'*) {health} ;;
+    *'"op":"peer_offer"'*) : ;;
+    *) printf '{{"id":%s,"ok":true}}\n' "$id" ;;
+  esac
+done
+"#,
+            spawns = dir.join("spawns").display(),
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn quick_limits() -> HealthLimits {
+        HealthLimits {
+            // A shell stand-in answers in milliseconds, but slower under load: room for that.
+            interval: Duration::from_millis(400),
+            // Parallel tests slow the shell stand-ins: 300 ms ended healthy ones at times.
+            timeout: Duration::from_millis(800),
+            misses: 2,
+            offer: Duration::from_millis(300),
+            request: REQUEST_TIMEOUT,
+            connect: Duration::from_secs(45),
+            frames: Duration::from_secs(20),
+            capture: Duration::from_secs(1),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn backend_with(dir: &Path, health: &str) -> Arc<Backend> {
+        let backend = Backend::with_detected(Detected {
+            binary: Some(health_helper(dir, health)),
+            reason: None,
+            code: None,
+        });
+        backend.set_health_limits(quick_limits());
+        backend
+    }
+
+    /// Wait (at most 5 s) until the helper was ended, and say why.
+    #[cfg(unix)]
+    async fn ended_for(backend: &Backend) -> Option<String> {
+        ended_after(backend, 0).await
+    }
+
+    /// The same, for an ending after `before` endings already counted.
+    #[cfg(unix)]
+    async fn ended_after(backend: &Backend, before: u64) -> Option<String> {
+        for _ in 0..100 {
+            let state = backend.helper_state();
+            if state["restarts"].as_u64().unwrap_or(0) > before {
+                return state["lastRestart"]["reason"].as_str().map(str::to_string);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_stops_answering_health_is_ended_and_the_next_request_starts_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with(dir.path(), "").await;
+        backend.call("screenshot", json!({})).await.unwrap();
+        assert_ne!(backend.helper_state()["state"], "stopped");
+        assert_eq!(ended_for(&backend).await.as_deref(), Some("unresponsive"));
+        assert_eq!(backend.helper_state()["state"], "stopped");
+        assert!(!backend.started());
+        backend.call("screenshot", json!({})).await.unwrap();
+        let spawns = std::fs::read_to_string(dir.path().join("spawns")).unwrap();
+        assert_eq!(spawns.lines().count(), 2, "{spawns}");
+    }
+
+    /// Review of !24: a helper that stops reading stdin fills its pipe. The write is under the
+    /// request's deadline too: the helper is retired, and the next request starts a new one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_stops_reading_is_ended_even_with_its_pipe_full() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rtx-control");
+        let script = format!(
+            r#"#!/bin/sh
+echo started >> '{spawns}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"op":"freeze"'*) exec sleep 600 ;;
+  esac
+  printf '{{"id":%s,"ok":true}}\n' "$id"
+done
+"#,
+            spawns = dir.path().join("spawns").display(),
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = Backend::with_detected(Detected {
+            binary: Some(path),
+            reason: None,
+            code: None,
+        });
+        backend.set_health_limits(quick_limits());
+        // A running helper to freeze. Under load the 300 ms health check can end the first one
+        // before it answers: then the next request starts another.
+        let mut started = Err(ApiError::new(500, "not tried"));
+        for _ in 0..3 {
+            started = backend.call("screenshot", json!({})).await;
+            if started.is_ok() {
+                break;
+            }
+        }
+        if let Err(error) = started {
+            panic!("first request: {} {}", error.status, error.message);
+        }
+        let before = backend.helper_state()["restarts"].as_u64().unwrap_or(0);
+        let _ = backend
+            .call_unstarted("freeze", json!({}), Duration::from_millis(200))
+            .await;
+        // Far more than a pipe holds: this write can't finish.
+        let at = Instant::now();
+        let big = "x".repeat(1024 * 1024);
+        let error = backend
+            .call_unstarted("big", json!({ "data": big }), Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        // 504 when its own deadline cut the write; 502 when the watchdog ended the helper first.
+        assert!(matches!(error.status, 502 | 504), "{}: {}", error.status, error.message);
+        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+        let reason = ended_after(&backend, before).await;
+        assert!(
+            matches!(reason.as_deref(), Some("stdin-blocked") | Some("unresponsive")),
+            "{reason:?}"
+        );
+        assert!(backend.pending.lock().unwrap().is_empty());
+        backend.call("screenshot", json!({})).await.unwrap();
+        let spawns = std::fs::read_to_string(dir.path().join("spawns")).unwrap();
+        // One more than the frozen helper (more if a first one was ended before answering).
+        assert!(spawns.lines().count() >= 2, "{spawns}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unanswered_offer_ends_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with(dir.path(), r#"{"id":ID,"ok":true,"peers":[]}"#).await;
+        let error = backend.call("peer_offer", json!({ "sdp": "v=0" })).await.unwrap_err();
+        assert_eq!(error.status, 504, "{}", error.message);
+        assert_eq!(error.code.as_deref(), Some(HELPER_TIMEOUT));
+        assert_eq!(ended_for(&backend).await.as_deref(), Some("offer-timeout"));
+    }
+
+    /// QA of !24: a stopped helper still holds its desktop session. Ending it resumes it so its
+    /// SIGTERM acts, and the next helper starts only once it is gone (not 5 ms after the kill).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_helper_is_gone_before_the_next_one_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, log) = trapping_helper(dir.path());
+        let backend = Backend::with_detected(Detected {
+            binary: Some(path),
+            reason: None,
+            code: None,
+        });
+        backend.set_health_limits(quick_limits());
+        backend.call("screenshot", json!({})).await.unwrap();
+        let pid = backend.helper_state()["pid"].as_u64().unwrap();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGSTOP);
+        }
+        assert_eq!(ended_for(&backend).await.as_deref(), Some("unresponsive"));
+        backend.call("screenshot", json!({})).await.unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_old_gone_before_next(&lines, pid);
+        backend.dispose();
+    }
+
+    /// A stand-in that logs "started PID" and, on SIGTERM, "exited PID" a moment later.
+    #[cfg(unix)]
+    fn trapping_helper(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("rtx-control");
+        let log = dir.join("spawns");
+        let script = format!(
+            r#"#!/bin/sh
+echo "started $$" >> '{log}'
+trap 'sleep 0.3; echo "exited $$" >> "{log}"; exit 0' TERM
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  printf '{{"id":%s,"ok":true,"peers":[]}}\n' "$id"
+done
+"#,
+            log = log.display(),
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (path, log)
+    }
+
+    /// The log of `trapping_helper`: A started, A exited, and only then B started.
+    #[cfg(unix)]
+    fn assert_old_gone_before_next(lines: &[String], pid: u64) {
+        let started: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].starts_with("started "))
+            .collect();
+        assert_eq!(started.len(), 2, "{lines:?}");
+        assert_eq!(lines[started[0]], format!("started {pid}"), "{lines:?}");
+        let exited = lines.iter().position(|line| *line == format!("exited {pid}"));
+        assert!(exited.is_some_and(|at| at < started[1]), "{lines:?}");
+    }
+
+    /// Review of !24 (QA round): a request that arrives while the helper is being ended, after
+    /// `running` was taken and before it was told to stop, still waits for it to be gone.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_during_the_ending_waits_for_the_old_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, log) = trapping_helper(dir.path());
+        let backend = Backend::with_detected(Detected {
+            binary: Some(path),
+            reason: None,
+            code: None,
+        });
+        backend.set_health_limits(quick_limits());
+        backend.call("screenshot", json!({})).await.unwrap();
+        let pid = backend.helper_state()["pid"].as_u64().unwrap();
+        let pause = Arc::new((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        *backend.retire_pause.lock().unwrap() = Some(pause.clone());
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGSTOP);
+        }
+        // The watchdog is now ending it, held between taking `running` and stopping it.
+        let reached = pause.clone();
+        tokio::task::spawn_blocking(move || reached.0.wait()).await.unwrap();
+        assert_eq!(backend.helper_state()["state"], "stopped");
+        let next = {
+            let backend = backend.clone();
+            tokio::spawn(async move { backend.call("screenshot", json!({})).await })
+        };
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(lines.lines().count(), 1, "a new helper started early: {lines}");
+        let release = pause.clone();
+        tokio::task::spawn_blocking(move || release.1.wait()).await.unwrap();
+        next.await.unwrap().unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_old_gone_before_next(&lines, pid);
+        backend.dispose();
+    }
+
+    /// QA F1 with the viewer's own 20 s close: captures keep failing for an unknown reason while
+    /// views come and go. No view is open when it is judged; the helper is still ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn captures_failing_across_views_end_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with(
+            dir.path(),
+            r#"{"id":ID,"ok":true,"peers":[],"captureFailing":{"forMs":19000,"lastMs":200}}"#,
+        )
+        .await;
+        let _ = backend.call("screenshot", json!({})).await;
+        assert_eq!(ended_for(&backend).await.as_deref(), Some("capture-failing"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_view_that_never_connects_ends_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with(
+            dir.path(),
+            r#"{"id":ID,"ok":true,"peers":[{"session":1,"connected":false,"ageMs":46000,"connectedMs":null,"frameAgeMs":null}]}"#,
+        )
+        .await;
+        // Starts the helper; its first health check may end it before this is answered.
+        let _ = backend.call("screenshot", json!({})).await;
+        assert_eq!(ended_for(&backend).await.as_deref(), Some("view-not-connected (live view 1)"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connected_view_without_frames_ends_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with(
+            dir.path(),
+            r#"{"id":ID,"ok":true,"peers":[{"session":2,"connected":true,"ageMs":30000,"connectedMs":25000,"frameAgeMs":21000}]}"#,
+        )
+        .await;
+        // Starts the helper; its first health check may end it before this is answered.
+        let _ = backend.call("screenshot", json!({})).await;
+        assert_eq!(ended_for(&backend).await.as_deref(), Some("view-no-frames (live view 2)"));
+    }
+
+    /// Healthy views, or an older helper without `health` (`unknown op`): it keeps running, and
+    /// the checks don't count as use (the idle stop isn't pushed back).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn healthy_or_older_helpers_keep_running_and_checks_are_not_use() {
+        for health in [
+            r#"{"id":ID,"ok":true,"peers":[{"session":1,"connected":true,"ageMs":9000,"connectedMs":8000,"frameAgeMs":40},{"session":3,"connected":false,"ageMs":2000}]}"#,
+            r#"{"id":ID,"ok":false,"error":"unknown op health"}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = backend_with(dir.path(), health).await;
+            backend.call("screenshot", json!({})).await.unwrap();
+            let deadline = backend.inner().idle_deadline;
+            let used = backend.inner().last_use;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let state = backend.helper_state();
+            assert_eq!(state["state"], "running", "{health}: {state}");
+            assert_eq!(state["restarts"], 0, "{health}: {state}");
+            assert_eq!(backend.inner().idle_deadline, deadline);
+            assert_eq!(backend.inner().last_use, used);
+            backend.dispose();
+        }
+    }
+
+    #[test]
+    fn view_rules_read_the_health_answer() {
+        let limits = HealthLimits::default();
+        let views = |peers: Value| view_problem(&json!({ "peers": peers }), &limits);
+        assert_eq!(views(json!([])), None);
+        // Connected, no frame answered yet: counted from when it connected.
+        assert_eq!(
+            views(json!([{ "session": 4, "connected": true, "connectedMs": 21000, "frameAgeMs": null }])),
+            Some("view-no-frames (live view 4)".into())
+        );
+        assert_eq!(
+            views(json!([{ "session": 4, "connected": true, "connectedMs": 5000, "frameAgeMs": null }])),
+            None
+        );
+        assert_eq!(
+            views(json!([{ "session": 5, "connected": false, "ageMs": 44000 }])),
+            None
+        );
+        // Unknown capture failures, across views: long enough and still happening.
+        let failing = |for_ms: u64, last_ms: u64| {
+            view_problem(
+                &json!({ "peers": [], "captureFailing": { "forMs": for_ms, "lastMs": last_ms } }),
+                &limits,
+            )
+        };
+        assert_eq!(failing(16000, 100), Some("capture-failing".into()));
+        assert_eq!(failing(14000, 100), None);
+        // Long over: no view has asked since.
+        assert_eq!(failing(16000, 60000), None);
+        assert_eq!(
+            view_problem(&json!({ "peers": [], "captureFailing": null }), &limits),
+            None
+        );
+        // An older helper's `unknown op` has no views: nothing to judge.
+        assert_eq!(view_problem(&json!({ "error": "unknown op" }), &limits), None);
     }
 }

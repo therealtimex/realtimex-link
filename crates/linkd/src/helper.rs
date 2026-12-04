@@ -42,6 +42,33 @@ impl Child {
         }
     }
 
+    /// Its process id, when it is this daemon's own child.
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Child::Local(child) => child.id(),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Ask it to end (SIGTERM, for this daemon's own child on Unix); elsewhere, end it now.
+    pub fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Child::Local(child) = self {
+            if let Some(pid) = child.id() {
+                // SAFETY: a signal to our own child's pid, which isn't reaped yet (we hold it).
+                // SIGCONT too: a stopped helper (kill -STOP, or wedged in a stop) acts on its
+                // SIGTERM only once it runs again (realtimex-link#17 QA).
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    libc::kill(pid as libc::pid_t, libc::SIGCONT);
+                }
+                return;
+            }
+        }
+        self.start_kill();
+    }
+
     /// Its exit code, once it exited.
     pub async fn wait(&mut self) -> Option<i32> {
         match self {

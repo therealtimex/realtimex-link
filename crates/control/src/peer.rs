@@ -58,6 +58,8 @@ pub enum ToMain {
     /// Capture a frame of `display` (None: the primary) at most `max_width` wide and send it back
     /// on `reply`.
     Frame {
+        /// The view asking (realtimex-link#17: `health` says when each was last answered).
+        session: u64,
         max_width: u32,
         display: Option<String>,
         reply: Sender<SessionIn>,
@@ -472,6 +474,7 @@ impl Session {
         self.frame_pending = true;
         self.next_frame = now + Duration::from_secs(1) / self.options.frame_rate();
         let _ = self.to_main.send(ToMain::Frame {
+            session: self.id,
             max_width: self.options.max_width,
             display: self.options.display.clone(),
             reply: self.me.clone(),

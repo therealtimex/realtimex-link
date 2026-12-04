@@ -16,6 +16,12 @@ const BINARIES: &[&str] = &[
 ];
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread ran detect(): tests check that a request never does.
+    pub static DETECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tailnet {
     pub address: String,
@@ -80,6 +86,8 @@ pub fn parse_status(output: &str) -> Option<Option<Tailnet>> {
 /// alone is not enough, since mobile carriers and ISPs hand out the same range (CGNAT), and their
 /// other customers must not reach this computer's sign-in.
 pub async fn detect() -> Option<Tailnet> {
+    #[cfg(test)]
+    DETECTS.with(|count| count.set(count.get() + 1));
     for binary in BINARIES {
         let Some(output) = run(
             binary,
