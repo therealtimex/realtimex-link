@@ -929,29 +929,45 @@ impl Backend {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, reply);
-        let written = match self.stdin.lock().await.as_mut() {
-            Some((generation, _)) if only.is_some_and(|only| only != *generation) => false,
-            // Flushed: under the service the pipe is an async file that buffers writes.
-            Some((_, stdin)) => {
-                stdin.write_all(text.as_bytes()).await.is_ok() && stdin.flush().await.is_ok()
+        // realtimex-link#17 review: the deadline covers the stdin lock and the write too. A helper
+        // that stops reading fills its pipe, and a write that waited forever would keep the
+        // health check from ever timing out. `writing`: the generation a write started on and
+        // hadn't finished, when the deadline came.
+        let writing = std::sync::atomic::AtomicU64::new(0);
+        let work = async {
+            let written = match self.stdin.lock().await.as_mut() {
+                Some((generation, _)) if only.is_some_and(|only| only != *generation) => false,
+                // Flushed: under the service the pipe is an async file that buffers writes.
+                Some((generation, stdin)) => {
+                    writing.store(*generation, Ordering::SeqCst);
+                    let done = stdin.write_all(text.as_bytes()).await.is_ok()
+                        && stdin.flush().await.is_ok();
+                    writing.store(0, Ordering::SeqCst);
+                    done
+                }
+                None => false,
+            };
+            if !written {
+                return Err(ApiError::new(502, "Remote Control helper exited"));
             }
-            None => false,
+            answer
+                .await
+                .unwrap_or_else(|_| Err(ApiError::new(502, "Remote Control helper exited")))
         };
-        if !written {
-            self.pending
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
-            return Err(ApiError::new(502, "Remote Control helper exited"));
-        }
-        match tokio::time::timeout(timeout, answer).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ApiError::new(502, "Remote Control helper exited")),
+        let result = tokio::time::timeout(timeout, work).await;
+        // Whatever happened, this request no longer waits for an answer.
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        match result {
+            Ok(result) => result,
             Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&id);
+                let cut = writing.load(Ordering::SeqCst);
+                if cut != 0 {
+                    // A request cut off halfway leaves the helper's input unreadable: retire it.
+                    self.end_wedged(cut, "stdin-blocked");
+                }
                 Err(ApiError::new(504, format!("Remote Control {op} timed out")))
             }
         }
@@ -1480,6 +1496,59 @@ done
         assert_eq!(ended_for(&backend).await.as_deref(), Some("unresponsive"));
         assert_eq!(backend.helper_state()["state"], "stopped");
         assert!(!backend.started());
+        backend.call("screenshot", json!({})).await.unwrap();
+        let spawns = std::fs::read_to_string(dir.path().join("spawns")).unwrap();
+        assert_eq!(spawns.lines().count(), 2, "{spawns}");
+    }
+
+    /// Review of !24: a helper that stops reading stdin fills its pipe. The write is under the
+    /// request's deadline too: the helper is retired, and the next request starts a new one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_stops_reading_is_ended_even_with_its_pipe_full() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rtx-control");
+        let script = format!(
+            r#"#!/bin/sh
+echo started >> '{spawns}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"op":"freeze"'*) exec sleep 600 ;;
+  esac
+  printf '{{"id":%s,"ok":true}}\n' "$id"
+done
+"#,
+            spawns = dir.path().join("spawns").display(),
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = Backend::with_detected(Detected {
+            binary: Some(path),
+            reason: None,
+            code: None,
+        });
+        backend.set_health_limits(quick_limits());
+        backend.call("screenshot", json!({})).await.unwrap();
+        let _ = backend
+            .call_unstarted("freeze", json!({}), Duration::from_millis(200))
+            .await;
+        // Far more than a pipe holds: this write can't finish.
+        let at = Instant::now();
+        let big = "x".repeat(1024 * 1024);
+        let error = backend
+            .call_unstarted("big", json!({ "data": big }), Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 504, "{}", error.message);
+        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+        let reason = ended_for(&backend).await;
+        assert!(
+            matches!(reason.as_deref(), Some("stdin-blocked") | Some("unresponsive")),
+            "{reason:?}"
+        );
+        assert!(backend.pending.lock().unwrap().is_empty());
         backend.call("screenshot", json!({})).await.unwrap();
         let spawns = std::fs::read_to_string(dir.path().join("spawns")).unwrap();
         assert_eq!(spawns.lines().count(), 2, "{spawns}");
