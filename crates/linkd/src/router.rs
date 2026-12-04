@@ -2423,7 +2423,15 @@ async fn peer_offer(
     // while it is attached, else the view starts on the primary.
     // A view always shows a concrete display, the primary unless it had one (realtimex-link#12;
     // review of !15): what it shows and where its clicks land can't come apart.
-    let attached = fresh_displays(&shared).await.unwrap_or_default();
+    // A helper that didn't answer (its `start` or `displays`) or was ended fails the offer now
+    // (realtimex-link#17 QA): sending `peer_offer` would wait for the same helper again, and the
+    // answer would come after RealTimeX stopped waiting (20 s), as "offline". Any other display
+    // error still starts the view on the primary.
+    let attached = match fresh_displays(&shared).await {
+        Ok(attached) => attached,
+        Err(error) if crate::backend::helper_failed(&error) => return error.into_response(),
+        Err(_) => Vec::new(),
+    };
     let hint = displays::named(body.get("display")).filter(|hint| displays::has(&attached, hint));
     let follows = hint.is_none();
     let display = hint.or_else(|| displays::primary(&attached));
@@ -3331,6 +3339,80 @@ mod tests {
 
             host.set_incoming_for_test(true);
             assert_eq!(status(relayed).await.status(), StatusCode::OK);
+        }
+
+        /// QA of !24 (round 2): a helper whose `start` never answers fails a live view's offer once,
+        /// `helper-timeout`, without sending it `peer_offer` and waiting a second time.
+        #[tokio::test]
+        async fn an_offer_to_a_helper_that_never_starts_fails_after_one_wait() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let helper = dir.path().join("rtx-control");
+            let script = format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{requests}'
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"op":"start"'*) : ;;
+    *) printf '{{"id":%s,"ok":true,"displays":[],"peers":[]}}\n' "$id" ;;
+  esac
+done
+"#,
+                requests = dir.path().join("requests").display(),
+            );
+            std::fs::write(&helper, script).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let backend = Backend::with_detected(crate::backend::Detected {
+                binary: Some(helper),
+                reason: None,
+                code: None,
+            });
+            let limits = crate::backend::HealthLimits {
+                request: Duration::from_millis(500),
+                ..Default::default()
+            };
+            let request_limit = limits.request;
+            backend.set_health_limits(limits);
+            let data = dir.path().join("data");
+            let store = Arc::new(crate::store::Store::open(&data).unwrap());
+            let secrets = crate::secret_box::SecretBox::new(&data);
+            let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
+            let host = Host::new(store, secrets, backend, 0, log.clone());
+            host.change_password(None).await.unwrap();
+            host.set_incoming_for_test(true);
+            let admitted = host
+                .admit(
+                    &json!({ "password": host.password(), "client": { "id": "c1", "name": "ThinkPad" } }),
+                    "100.64.0.2",
+                    "public",
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(admitted.status, 200, "{}", admitted.body);
+            let token = admitted.body["token"].as_str().unwrap().to_string();
+            let relayed = routes(&new_shared(Arc::downgrade(&host), true, false, log).unwrap());
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/remote-control/peer/offer")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "sdp": "v=0\r\n" }).to_string()))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([100, 64, 0, 2], 50000))));
+            let at = Instant::now();
+            let answer = relayed.oneshot(request).await.unwrap();
+            let took = at.elapsed();
+            assert_eq!(answer.status(), StatusCode::GATEWAY_TIMEOUT);
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 16).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], crate::backend::HELPER_TIMEOUT, "{body}");
+            assert!(took < request_limit * 2, "waited twice: {took:?}");
+            let requests = std::fs::read_to_string(dir.path().join("requests")).unwrap_or_default();
+            assert!(!requests.contains("peer_offer"), "{requests}");
         }
 
         /// The caller is an agent that may view and control, as `local:<id>`, via `local`.

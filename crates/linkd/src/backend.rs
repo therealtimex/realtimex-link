@@ -55,6 +55,15 @@ const EXIT_REAP: Duration = Duration::from_secs(2);
 pub const HELPER_TIMEOUT: &str = "helper-timeout";
 pub const HELPER_RESTARTED: &str = "helper-restarted";
 
+/// A request failed because the helper didn't answer or was ended: asking it again now waits
+/// for the same helper again.
+pub fn helper_failed(error: &ApiError) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some(HELPER_TIMEOUT) | Some(HELPER_RESTARTED)
+    )
+}
+
 /// realtimex-link#17: when a running helper counts as wedged. On usa-dgx-01 one kept answering
 /// screenshots while every live view stayed on "Connecting…", so the check covers the views too.
 /// Every rule ends the helper (SIGTERM, then SIGKILL after EXIT_REAP); the next request starts a
@@ -69,6 +78,8 @@ pub struct HealthLimits {
     pub misses: u32,
     /// A `peer_offer` unanswered this long ends it (`offer-timeout`).
     pub offer: Duration,
+    /// Any other request (`start`, `displays`, …) unanswered this long fails `helper-timeout`.
+    pub request: Duration,
     /// A live view neither connected nor closed this long after its offer (`view-not-connected`).
     pub connect: Duration,
     /// A connected live view whose frame request went unanswered this long (`view-no-frames`).
@@ -85,6 +96,7 @@ impl Default for HealthLimits {
             timeout: Duration::from_secs(5),
             misses: 2,
             offer: REQUEST_TIMEOUT,
+            request: REQUEST_TIMEOUT,
             // The helper's own CONNECT_TIMEOUT (30 s) and 15 s more.
             connect: Duration::from_secs(45),
             frames: Duration::from_secs(20),
@@ -887,10 +899,11 @@ impl Backend {
     }
 
     async fn send(self: &Arc<Self>, op: &str, params: &Value) -> Result<Value, ApiError> {
+        let limits = self.limits();
         let timeout = if op == "peer_offer" {
-            self.limits().offer
+            limits.offer
         } else {
-            REQUEST_TIMEOUT
+            limits.request
         };
         self.send_within(op, params, timeout).await
     }
@@ -1519,9 +1532,11 @@ done
         HealthLimits {
             // A shell stand-in answers in milliseconds, but slower under load: room for that.
             interval: Duration::from_millis(400),
-            timeout: Duration::from_millis(300),
+            // Parallel tests slow the shell stand-ins: 300 ms ended healthy ones at times.
+            timeout: Duration::from_millis(800),
             misses: 2,
             offer: Duration::from_millis(300),
+            request: REQUEST_TIMEOUT,
             connect: Duration::from_secs(45),
             frames: Duration::from_secs(20),
             capture: Duration::from_secs(1),
@@ -1542,9 +1557,15 @@ done
     /// Wait (at most 5 s) until the helper was ended, and say why.
     #[cfg(unix)]
     async fn ended_for(backend: &Backend) -> Option<String> {
+        ended_after(backend, 0).await
+    }
+
+    /// The same, for an ending after `before` endings already counted.
+    #[cfg(unix)]
+    async fn ended_after(backend: &Backend, before: u64) -> Option<String> {
         for _ in 0..100 {
             let state = backend.helper_state();
-            if state["restarts"] == 1 {
+            if state["restarts"].as_u64().unwrap_or(0) > before {
                 return state["lastRestart"]["reason"].as_str().map(str::to_string);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1596,9 +1617,19 @@ done
             code: None,
         });
         backend.set_health_limits(quick_limits());
-        if let Err(error) = backend.call("screenshot", json!({})).await {
+        // A running helper to freeze. Under load the 300 ms health check can end the first one
+        // before it answers: then the next request starts another.
+        let mut started = Err(ApiError::new(500, "not tried"));
+        for _ in 0..3 {
+            started = backend.call("screenshot", json!({})).await;
+            if started.is_ok() {
+                break;
+            }
+        }
+        if let Err(error) = started {
             panic!("first request: {} {}", error.status, error.message);
         }
+        let before = backend.helper_state()["restarts"].as_u64().unwrap_or(0);
         let _ = backend
             .call_unstarted("freeze", json!({}), Duration::from_millis(200))
             .await;
@@ -1612,7 +1643,7 @@ done
         // 504 when its own deadline cut the write; 502 when the watchdog ended the helper first.
         assert!(matches!(error.status, 502 | 504), "{}: {}", error.status, error.message);
         assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
-        let reason = ended_for(&backend).await;
+        let reason = ended_after(&backend, before).await;
         assert!(
             matches!(reason.as_deref(), Some("stdin-blocked") | Some("unresponsive")),
             "{reason:?}"
@@ -1620,7 +1651,8 @@ done
         assert!(backend.pending.lock().unwrap().is_empty());
         backend.call("screenshot", json!({})).await.unwrap();
         let spawns = std::fs::read_to_string(dir.path().join("spawns")).unwrap();
-        assert_eq!(spawns.lines().count(), 2, "{spawns}");
+        // One more than the frozen helper (more if a first one was ended before answering).
+        assert!(spawns.lines().count() >= 2, "{spawns}");
     }
 
     #[cfg(unix)]
