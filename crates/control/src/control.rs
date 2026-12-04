@@ -67,6 +67,8 @@
 //! {"id":20,"op":"health"} -> {"id":20,"ok":true,"peers":[{"session":1,"connected":true,
 //!     "ageMs":4100,"connectedMs":3900,"frameAgeMs":40}]}   (frameAgeMs: since a frame was
 //!     captured, or failed for a known reason; null before the first)
+//!     and "captureFailing":{"forMs":19000,"lastMs":40}: live-view captures failing for an unknown
+//!     reason, across views, from the first failure to the latest (null after a captured frame)
 //! ```
 //!
 //! Errors answer `{"id":..,"ok":false,"error":"…"}`, with a `"code"` when the server can say
@@ -136,6 +138,9 @@ struct Controller {
     peers: HashMap<u64, Peer>,
     /// Each open live view's health, for `health` (realtimex-link#17).
     views: HashMap<u64, ViewHealth>,
+    /// Live-view captures failing for an unknown reason since (first, latest), across views:
+    /// closing a view and opening the next doesn't reset it, only a captured frame does.
+    capture_failing: Option<(Instant, Instant)>,
     next_peer: u64,
     to_main: Sender<Msg>,
     /// The accessibility runner (ax.rs, realtimex-ai-app#3055 §2.2).
@@ -966,6 +971,7 @@ pub fn run() -> Result<()> {
         held_codes: Vec::new(),
         peers: HashMap::new(),
         views: HashMap::new(),
+        capture_failing: None,
         next_peer: 0,
         to_main: to_main.clone(),
         ax: crate::ax::Ax::default(),
@@ -1175,7 +1181,14 @@ impl Controller {
             .into_iter()
             .map(|session| self.views[session].json(*session, now))
             .collect();
-        json!({ "peers": peers })
+        let ms = |at: Instant| now.saturating_duration_since(at).as_millis() as u64;
+        let failing = self.capture_failing.map(|(first, latest)| {
+            json!({
+                "forMs": latest.saturating_duration_since(first).as_millis() as u64,
+                "lastMs": ms(latest),
+            })
+        });
+        json!({ "peers": peers, "captureFailing": failing })
     }
 
     /// A peer session's request (a frame) or report (DataChannel text, state).
@@ -1204,6 +1217,12 @@ impl Controller {
                 let counts = match &frame {
                     Ok(_) => true,
                     Err(error) => error_code(error).is_some(),
+                };
+                let now = Instant::now();
+                self.capture_failing = match (counts, self.capture_failing) {
+                    (true, _) => None,
+                    (false, Some((first, _))) => Some((first, now)),
+                    (false, None) => Some((now, now)),
                 };
                 let _ = reply.send(peer::SessionIn::Frame(frame));
                 if counts {
