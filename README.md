@@ -287,6 +287,20 @@ kebab-case.
   transfers are its own; Activity rows as for `local-ax`. They work with "Allow remote control"
   off and without Tailscale or the relay: localhost is not remote control. No `connect`,
   connection requests, `frames`, `peer/offer` or `ax/*` here (404).
+- **`admitted-by-request`** (realtimex-ai-app#3791): `POST /v1/host/connection-requests/decide
+  { requestRef, decision: "allow-control" | "allow-view" }` answers `{ status: "allowed", client:
+  { id, clientId } }`, the entry the allow admitted (its `clientId` is a fresh one when the
+  request's own client ID belongs to an entry whose key still works); deny still answers `{ status:
+  "denied" }`. That entry keeps `admittedByRequest: "<requestRef>"` in `GET /v1/host/clients`,
+  across restarts; entries admitted any other way (password, client key, account) have none. A
+  request being allowed stays in `GET /v1/host/connection-requests` (as `pending`) until its
+  entry and its outcome are saved.
+- **`request-outcome`** (realtimex-ai-app#3791): `GET /v1/host/connection-requests/<requestRef>` →
+  `{ ref, status, createdAt, settledAt?, client?, reason? }`. `status`: `pending`, `allowed` (with
+  `client: { id, clientId }`), `denied` or `expired` (`reason: "withdrawn"` when the requester gave
+  up, `"restart"` when Link stopped while it was open). Kept on disk for 24 h after it settles; a
+  request open when Link stopped is settled at the next start (allowed when its entry was saved).
+  404 `unknown` for any other ref.
 - `PUT /v1/origin`, `/v1/shared`, `/v1/artifacts`, `/v1/webhooks` and `POST /v1/inbox/ack` name the
   adopted exposure; any other is 409 `exposure-mismatch`.
 - **Public request bodies** (413 beyond): `a` and `e` 1 MiB, `h` 15 MiB, `m` 50 MiB, `p` 10 MiB.

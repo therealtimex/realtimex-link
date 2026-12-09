@@ -55,6 +55,13 @@ pub const FEATURES: &[&str] = &[
     // realtimex-ai-app#3241: GET/POST /v1/supervision ("Reopen RealTimeX if it crashes"), and
     // `reopenRealtimex` and `supervision` in GET /v1/status.
     "supervision",
+    // realtimex-ai-app#3791: allowing a connection request answers the admitted entry
+    // ({status: "allowed", client: {id, clientId}}) and the entry keeps `admittedByRequest`
+    // (the request's ref), also after a restart.
+    "admitted-by-request",
+    // realtimex-ai-app#3791: GET /v1/host/connection-requests/{ref}, the request's outcome
+    // (pending, allowed with the entry, denied, expired), kept on disk a day after it settles.
+    "request-outcome",
 ];
 /// POST /v1/hello's proof: HMAC-SHA256 keyed with the token over this, the daemon's port, and the
 /// caller's nonce (see `hello_proof`).
@@ -146,6 +153,10 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/host/settings", post(host_settings))
         .route("/v1/host/connection-requests", get(connection_requests))
         .route("/v1/host/connection-requests/decide", post(decide_request))
+        .route(
+            "/v1/host/connection-requests/{reference}",
+            get(connection_request_outcome),
+        )
         .route("/v1/host/password", get(password))
         .route("/v1/host/password/regenerate", post(regenerate_password))
         .route("/v1/host/password/set", post(set_password))
@@ -1037,6 +1048,13 @@ async fn connection_requests(State(state): State<Shared>) -> Answer {
     Ok(Json(state.host.connection_requests()))
 }
 
+async fn connection_request_outcome(
+    State(state): State<Shared>,
+    axum::extract::Path(reference): axum::extract::Path<String>,
+) -> Answer {
+    Ok(Json(state.host.connection_request_outcome(&reference)?))
+}
+
 async fn decide_request(State(state): State<Shared>, Body64(body): Body64) -> Answer {
     let reference = body.get("requestRef").and_then(Value::as_str).unwrap_or("");
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
@@ -1195,6 +1213,14 @@ mod tests {
     fn start_with_this_computer_is_listed_only_on_windows() {
         assert_eq!(features(false).contains(&"unattended"), cfg!(windows));
         assert!(features(false).starts_with(FEATURES));
+    }
+
+    /// realtimex-ai-app#3791: RealTimeX trusts an allow's answer and the outcome route only
+    /// where these are listed.
+    #[test]
+    fn admitted_by_request_and_request_outcome_are_listed() {
+        assert!(features(false).contains(&"admitted-by-request"));
+        assert!(features(false).contains(&"request-outcome"));
     }
 
     /// realtimex-ai-app#3095: `local-rc` exactly when /v1/rc/* is served.

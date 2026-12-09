@@ -186,7 +186,8 @@ impl Host {
                             );
                         }
                     }),
-                ),
+                )
+                .keeping_outcomes(store.clone()),
                 audit,
                 ax: crate::ax::Ax::new(ax_state_dir()),
                 store,
@@ -487,6 +488,7 @@ impl Host {
                         "client-key",
                         None,
                         false,
+                        None,
                     )?
                 }
                 Some(KeyState::Revoked) => Admitted::refuse(
@@ -524,7 +526,7 @@ impl Host {
             if !request_id.is_empty() {
                 self.requests.withdraw(&request_id);
             }
-            return self.admit_client(&who, "password", None, false);
+            return self.admit_client(&who, "password", None, false, None);
         }
         // Same account (identity.rs): in at once with "Allow my own computers", else marked so.
         let identity = text("identity");
@@ -541,7 +543,7 @@ impl Host {
                 .await
         };
         if account.is_some() && self.state().new_computer_policy == "own-account" {
-            return self.admit_client(&who, "account", None, false);
+            return self.admit_client(&who, "account", None, false, None);
         }
         if self.state().new_computer_policy == "password-only" {
             return Ok(Admitted::refuse(
@@ -610,12 +612,14 @@ impl Host {
     }
 
     /// A client is in: a fresh 24 h token, and a client key when it has none for this password.
+    /// `by_request`: the connection request (`ref`) an owner's allow admits it by.
     fn admit_client(
         &self,
         who: &Who,
         admitted_by: &str,
         permissions: Option<&Value>,
         new_key: bool,
+        by_request: Option<&str>,
     ) -> Result<Admitted, ApiError> {
         let defaults = self.state().default_permissions.clone();
         let connected = self.clients.connect(ConnectRequest {
@@ -628,6 +632,7 @@ impl Host {
             via: &who.via,
             actor: who.actor,
             admitted_by,
+            admitted_by_request: by_request,
             new_key,
         })?;
         let Some(connected) = connected else {
@@ -688,7 +693,7 @@ impl Host {
             || ApiError::coded(409, "request-settled", "This request was already settled");
         if decision == "deny" {
             let request = self.requests.find(reference);
-            if !self.requests.deny(reference) {
+            if !self.requests.deny(reference)? {
                 return Err(settled());
             }
             if let Some(request) = request {
@@ -719,7 +724,16 @@ impl Host {
             address: request.remote_address.clone().unwrap_or_default(),
             via: request.via.clone(),
         };
-        let admitted = match self.admit_client(&who, "request", Some(&grant), true) {
+        // The entry is saved (with `admittedByRequest`) while the request is still listed as
+        // pending; `allow` then saves the outcome and only then takes it off the list
+        // (realtimex-ai-app#3791).
+        let admitted = match self.admit_client(
+            &who,
+            "request",
+            Some(&grant),
+            true,
+            Some(&request.reference),
+        ) {
             Ok(admitted) => admitted,
             Err(error) => {
                 self.requests.undecide(&request.reference);
@@ -738,11 +752,19 @@ impl Host {
             "view"
         };
         let connected = admitted.body.clone();
-        if !self
+        let entry = crate::requests::admitted_client(Some(&connected));
+        match self
             .requests
             .allow(&request.reference, grant, admitted.body)
         {
-            return Err(settled());
+            Ok(true) => {}
+            Ok(false) => return Err(settled()),
+            // The outcome couldn't be saved: the request stays listed and can be allowed again
+            // (its entry names it, so it's found either way).
+            Err(error) => {
+                self.requests.undecide(&request.reference);
+                return Err(error);
+            }
         }
         // The owner's answer, then the client's admission (Addendum 1 D3).
         self.note_access(&subject, "allowed", Some(permission));
@@ -759,7 +781,17 @@ impl Host {
                 json!({ "admittedBy": "request", "permission": permission }),
             );
         }
-        Ok(json!({ "status": "allowed" }))
+        // The admitted entry itself (realtimex-ai-app#3791): its `id` and its `clientId`, which
+        // is a fresh one when the requester's own ID already belongs to a working entry.
+        Ok(json!({ "status": "allowed", "client": entry }))
+    }
+
+    /// GET /v1/host/connection-requests/{ref} (realtimex-ai-app#3791): pending, allowed (with
+    /// the entry's `id` and `clientId`), denied or expired, kept a day after it settled.
+    pub fn connection_request_outcome(&self, reference: &str) -> Result<Value, ApiError> {
+        self.requests
+            .outcome(reference)
+            .ok_or_else(|| ApiError::coded(404, "unknown", "No such connection request"))
     }
 
     /// "Connected" once per session: after SESSION_GAP_MS without requests.
@@ -1677,6 +1709,176 @@ mod tests {
         assert!(!host.state().tailscale_checked);
         host.set_allow_incoming(false).await.unwrap();
         assert!(!host.settings().allow_incoming);
+    }
+
+    async fn hosting(dir: &std::path::Path) -> (Arc<Store>, Arc<Host>) {
+        let backend = Backend::with_detected(crate::backend::Detected {
+            binary: None,
+            reason: None,
+            code: None,
+        });
+        let store = Arc::new(Store::open(dir).unwrap());
+        let secrets = SecretBox::new(dir);
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
+        let host = Host::new(store.clone(), secrets, backend, 0, log);
+        host.change_password(None).await.unwrap();
+        host.set_incoming_for_test(true);
+        (store, host)
+    }
+
+    /// A computer without the password asks; the request's ref as this computer's UI sees it.
+    async fn ask(host: &Host, client_id: &str) -> String {
+        let asked = host
+            .admit(
+                &json!({ "client": { "id": client_id, "name": "Laptop" } }),
+                "203.0.113.7",
+                "public",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(asked.status, 202, "{}", asked.body);
+        let listed = host.connection_requests()["requests"].clone();
+        let request = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["clientId"] == client_id)
+            .cloned()
+            .unwrap();
+        request["ref"].as_str().unwrap().to_string()
+    }
+
+    fn reloaded(dir: &std::path::Path) -> (ClientStore, RequestStore) {
+        let store = Arc::new(Store::open(dir).unwrap());
+        let requests = RequestStore::new(Box::new(|_| {}), Box::new(|_| {}))
+            .keeping_outcomes(store.clone());
+        (ClientStore::new(store), requests)
+    }
+
+    /// realtimex-ai-app#3791: allowing answers the admitted entry; the entry names the request
+    /// in the clients list, and the request's outcome names the entry, also after a restart.
+    /// A password admission names no request.
+    #[tokio::test]
+    async fn an_allow_answers_and_keeps_the_entry_it_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, host) = hosting(dir.path()).await;
+        let by_password = host
+            .admit(
+                &json!({ "password": host.password(), "client": { "id": "pw-1", "name": "Mac" } }),
+                "203.0.113.8",
+                "public",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_password.status, 200, "{}", by_password.body);
+
+        let reference = ask(&host, "req-1").await;
+        assert_eq!(
+            host.connection_request_outcome(&reference).unwrap()["status"],
+            "pending"
+        );
+        let answer = host
+            .decide_connection_request(&reference, "allow-view")
+            .await
+            .unwrap();
+        assert_eq!(answer["status"], "allowed", "{answer}");
+        assert_eq!(answer["client"]["clientId"], "req-1");
+        let entry_id = answer["client"]["id"].as_str().unwrap().to_string();
+        assert!(!entry_id.is_empty());
+        assert!(host.connection_requests()["requests"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let listed = host.clients.list();
+        let entry = listed.iter().find(|c| c["id"] == entry_id.as_str()).unwrap();
+        assert_eq!(entry["admittedByRequest"], reference.as_str());
+        let password_entry = listed.iter().find(|c| c["clientId"] == "pw-1").unwrap();
+        assert!(password_entry
+            .get("admittedByRequest")
+            .is_none_or(Value::is_null));
+
+        let outcome = host.connection_request_outcome(&reference).unwrap();
+        assert_eq!(outcome["status"], "allowed");
+        assert_eq!(outcome["client"], answer["client"]);
+        assert!(outcome.get("settledAtMs").is_none());
+
+        // After a restart: the same entry, the same outcome.
+        let (clients, requests) = reloaded(dir.path());
+        let entry = clients.by_client_id("req-1").unwrap();
+        assert_eq!(entry["admittedByRequest"], reference.as_str());
+        assert_eq!(entry["id"], entry_id.as_str());
+        assert_eq!(requests.outcome(&reference).unwrap()["client"], answer["client"]);
+        assert!(clients
+            .by_client_id("pw-1")
+            .unwrap()
+            .get("admittedByRequest")
+            .is_none());
+
+        let unknown = host.connection_request_outcome("no-such-ref").unwrap_err();
+        assert_eq!((unknown.status, unknown.code.as_deref()), (404, Some("unknown")));
+    }
+
+    /// realtimex-ai-app#3791: a request naming a client ID whose entry still holds a working key
+    /// admits a new entry with a fresh clientId; that entry names the request, and the answer
+    /// and the outcome give the fresh clientId.
+    #[tokio::test]
+    async fn a_fresh_client_id_still_names_its_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, host) = hosting(dir.path()).await;
+        let by_password = host
+            .admit(
+                &json!({ "password": host.password(), "client": { "id": "taken", "name": "Mac" } }),
+                "203.0.113.8",
+                "public",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_password.status, 200, "{}", by_password.body);
+        let reference = ask(&host, "taken").await;
+        let answer = host
+            .decide_connection_request(&reference, "allow-control")
+            .await
+            .unwrap();
+        let fresh = answer["client"]["clientId"].as_str().unwrap().to_string();
+        assert_ne!(fresh, "taken");
+        let entry = host.clients.by_client_id(&fresh).unwrap();
+        assert_eq!(entry["id"], answer["client"]["id"]);
+        assert_eq!(entry["admittedByRequest"], reference.as_str());
+        assert!(host
+            .clients
+            .by_client_id("taken")
+            .unwrap()
+            .get("admittedByRequest")
+            .is_none());
+        let (clients, requests) = reloaded(dir.path());
+        assert_eq!(
+            clients.by_client_id(&fresh).unwrap()["admittedByRequest"],
+            reference.as_str()
+        );
+        assert_eq!(requests.outcome(&reference).unwrap()["client"]["clientId"], fresh.as_str());
+    }
+
+    /// realtimex-ai-app#3791: a denied request's outcome is "denied" without a client, now and
+    /// after a restart; deny answers as before.
+    #[tokio::test]
+    async fn a_deny_is_kept_as_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, host) = hosting(dir.path()).await;
+        let reference = ask(&host, "req-2").await;
+        let answer = host
+            .decide_connection_request(&reference, "deny")
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({ "status": "denied" }));
+        let outcome = host.connection_request_outcome(&reference).unwrap();
+        assert_eq!(outcome["status"], "denied");
+        assert!(outcome.get("client").is_none());
+        let (_, requests) = reloaded(dir.path());
+        assert_eq!(requests.outcome(&reference).unwrap()["status"], "denied");
     }
 
     #[test]

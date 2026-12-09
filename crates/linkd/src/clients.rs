@@ -142,6 +142,9 @@ pub struct ConnectRequest<'a> {
     pub via: &'a str,
     pub actor: &'a str,
     pub admitted_by: &'a str,
+    /// The connection request (its `ref`) whose allow admits this client: saved on the entry
+    /// as `admittedByRequest` (realtimex-ai-app#3791). None for any other admission.
+    pub admitted_by_request: Option<&'a str>,
     pub new_key: bool,
 }
 
@@ -277,6 +280,12 @@ impl ClientStore {
                 index = Some(clients.len() - 1);
             }
             let client = &mut clients[index.unwrap_or_default()];
+            // The request this entry was admitted by, so RealTimeX can tie an allow to exactly
+            // this entry after a lost answer or a restart (realtimex-ai-app#3791). Other
+            // admissions (password, client key, account) leave it as it is.
+            if let Some(reference) = request.admitted_by_request {
+                client.insert("admittedByRequest".into(), json!(reference));
+            }
             // An explicit grant (the owner's approval) is the current decision.
             if let Some(permissions) = request.permissions {
                 client.insert("permissions".into(), normalize_permissions(permissions));
@@ -531,6 +540,7 @@ mod tests {
                 via: "tailnet",
                 actor,
                 admitted_by: "password",
+                admitted_by_request: None,
                 new_key: false,
             })
             .unwrap()
@@ -591,6 +601,7 @@ mod tests {
                 via: "tailnet",
                 actor: "person",
                 admitted_by: "password",
+                admitted_by_request: None,
                 new_key: false,
             })
             .unwrap()
@@ -645,6 +656,49 @@ mod tests {
             // Known and expired: the controller is told to sign in again.
             assert!(clients.token_expired(token), "{token}");
         }
+    }
+
+    /// realtimex-ai-app#3791: an entry an allowed request made names that request, in the list
+    /// and after a restart (a new store reads it back); a password admission names none.
+    #[test]
+    fn an_entry_admitted_by_a_request_names_it_after_a_reload() {
+        let (dir, clients) = store();
+        let defaults = json!({ "view": true });
+        let password = connect(&clients, "ctl-1", "person", &defaults);
+        assert!(password.client.get("admittedByRequest").is_none());
+        let allowed = clients
+            .connect(ConnectRequest {
+                client_id: "ctl-2",
+                name: Some(&json!("Laptop")),
+                machine: None,
+                address: None,
+                default_permissions: &defaults,
+                permissions: Some(&json!({ "view": true, "control": false })),
+                via: "tailnet",
+                actor: "person",
+                admitted_by: "request",
+                admitted_by_request: Some("ref-1"),
+                new_key: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(allowed.client["admittedByRequest"], "ref-1");
+        // A later password sign-in of that entry keeps it; of the other one adds none.
+        connect(&clients, "ctl-2", "agent", &defaults);
+        connect(&clients, "ctl-1", "agent", &defaults);
+
+        let reloaded = ClientStore::new(Arc::new(Store::open(dir.path()).unwrap()));
+        let listed = reloaded.list();
+        let by_client = |id: &str| {
+            listed
+                .iter()
+                .find(|c| c["clientId"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(by_client("ctl-2")["admittedByRequest"], "ref-1");
+        assert_eq!(by_client("ctl-2")["id"], allowed.client["id"]);
+        assert!(by_client("ctl-1").get("admittedByRequest").is_none());
     }
 
     #[test]
