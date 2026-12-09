@@ -317,6 +317,20 @@ impl RequestStore {
             .map_err(ApiError::from)
     }
 
+    /// Kept requests that ended denied or expired (withdrawn included): they admitted nobody.
+    pub fn ended_without_admission(&self) -> Vec<String> {
+        let Some(Value::Object(map)) = self.outcomes.as_ref().and_then(|store| store.get(OUTCOMES_KEY))
+        else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter(|(_, record)| {
+                matches!(record.get("status").and_then(Value::as_str), Some("denied" | "expired"))
+            })
+            .map(|(reference, _)| reference.clone())
+            .collect()
+    }
+
     /// A settled outcome kept on disk, within its day.
     fn saved_outcome(&self, reference: &str, now: i64) -> Option<Value> {
         let saved = self.outcomes.as_ref()?.get(OUTCOMES_KEY)?;

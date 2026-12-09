@@ -298,11 +298,16 @@ kebab-case.
   expiry don't apply), even when its outcome can't be saved yet: that is retried at each access
   and at the next start. A failed admission leaves no entry. Allowing the same request again is
   the same entry, never a second; an entry naming a request that ended denied, withdrawn or
-  expired is revoked.
+  expired is revoked. Every change to the clients is saved before it shows: when saving fails,
+  nothing changes and the call answers an error (5xx), Revoke included. A revocation of a
+  request's entries that couldn't be saved is tried again at every access and at the next start;
+  until then Deny answers 500 `revoke-pending`.
 - **`request-outcome`** (realtimex-ai-app#3791): `GET /v1/host/connection-requests/<requestRef>` →
   `{ ref, status, createdAt?, settledAt?, client?, clients, reason? }`. The entries are the truth:
   when any entry names the request, `status` is `allowed`, `clients` lists every such entry `{ id,
-  clientId, revoked }` oldest first and `client` is the latest `{ id, clientId }`. Otherwise
+  clientId, revoked, revokePending }` oldest first and `client` is the latest `{ id, clientId }`.
+  `revoked` is what is saved; `revokePending: true` means it must be revoked but saving that
+  hasn't worked yet (it is still live). Otherwise
   `clients` is `[]` and `status` is `pending`, `denied` or `expired` (`reason: "withdrawn"` when the
   requester gave up, `"restart"` when Link stopped while it was open), or `allowed` with the kept
   `client` when that entry has since been removed. Kept on disk for 24 h after it settles; a request

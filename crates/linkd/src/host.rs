@@ -143,7 +143,7 @@ impl Host {
         log: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Arc<Self> {
         let audit = Audit::start(store.clone());
-        Arc::new_cyclic(|me: &Weak<Host>| {
+        let host = Arc::new_cyclic(|me: &Weak<Host>| {
             let created = log.clone();
             let settled = log.clone();
             let asked = audit.clone();
@@ -179,6 +179,8 @@ impl Host {
                         // Ended without an admission: no entry may name it (realtimex-ai-app#3791).
                         if matches!(request.status.as_str(), "denied" | "withdrawn" | "expired") {
                             if let Some(host) = revoker.upgrade() {
+                                // A failed save is kept and tried again at every access
+                                // (`revokePending` until then).
                                 let _ = host.clients.revoke_by_request(&request.reference);
                             }
                         }
@@ -231,7 +233,13 @@ impl Host {
                 me: me.clone(),
                 log,
             }
-        })
+        });
+        // Requests kept as denied or expired admitted nobody: an entry naming one (a revocation
+        // that couldn't be saved before Link stopped) is revoked now (realtimex-ai-app#3791).
+        for reference in host.requests.ended_without_admission() {
+            let _ = host.clients.revoke_by_request(&reference);
+        }
+        host
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -705,6 +713,20 @@ impl Host {
             }
             if let Some(request) = request {
                 self.note_access(&request_subject(&request, None), "denied", None);
+            }
+            // An entry naming it that couldn't be saved revoked yet: denied, but not done
+            // (realtimex-ai-app#3791); the outcome route shows it with `revokePending`.
+            if self
+                .clients
+                .by_request(reference)
+                .iter()
+                .any(|entry| entry["revoked"] != true)
+            {
+                return Err(ApiError::coded(
+                    500,
+                    "revoke-pending",
+                    "Denied, but a client it admitted couldn't be revoked yet",
+                ));
             }
             return Ok(json!({ "status": "denied" }));
         }
@@ -1951,7 +1973,7 @@ mod tests {
         assert_eq!(outcome["client"], entry);
         assert_eq!(
             outcome["clients"],
-            json!([{ "id": entry["id"], "clientId": entry["clientId"], "revoked": false }])
+            json!([{ "id": entry["id"], "clientId": entry["clientId"], "revoked": false, "revokePending": false }])
         );
 
         // Writes work again: the next access saves it, and a restart reads it back.
@@ -2030,6 +2052,115 @@ mod tests {
         host.requests.withdraw(&id);
         assert!(host.clients.authenticate(&entry.token, None).is_none());
         assert_eq!(host.clients.by_request(&withdrawn)[0]["revoked"], true);
+    }
+
+    /// realtimex-ai-app#3791 review: revoking a denied request's entry can't be saved. Nothing
+    /// changes yet (the list says live, as the disk does), Deny answers an error, the outcome
+    /// route says not revoked with `revokePending`; once saving works the next access saves
+    /// it, and a restart reads it revoked.
+    #[tokio::test]
+    async fn a_revocation_that_cannot_be_saved_is_pending_until_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, host) = hosting(dir.path()).await;
+        let reference = ask(&host, "req-8").await;
+        let entry = stray(&host, "stray-3", &reference);
+        let entry_id = entry.client["id"].as_str().unwrap().to_string();
+        host.clients.fail_writes_for_test(true);
+        let refused = host
+            .decide_connection_request(&reference, "deny")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_deref()),
+            (500, Some("revoke-pending"))
+        );
+        assert!(host.clients.revoke_by_request(&reference).is_err());
+        let listed = host.clients.list();
+        let live = listed.iter().find(|c| c["id"] == entry_id.as_str()).unwrap();
+        assert_eq!(live["revoked"], false);
+        assert!(host.clients.authenticate(&entry.token, None).is_some());
+        let outcome = host.connection_request_outcome(&reference).unwrap();
+        assert_eq!(outcome["clients"][0]["revoked"], false);
+        assert_eq!(outcome["clients"][0]["revokePending"], true);
+
+        host.clients.fail_writes_for_test(false);
+        let saved = host.clients.by_request(&reference);
+        assert_eq!(saved[0]["revoked"], true);
+        assert_eq!(saved[0]["revokePending"], false);
+        assert!(host.clients.authenticate(&entry.token, None).is_none());
+        let (clients, _) = reloaded(dir.path());
+        assert_eq!(clients.by_request(&reference)[0]["revoked"], true);
+    }
+
+    /// realtimex-ai-app#3791 review: Link stops before a revocation could be saved. The next
+    /// start revokes entries naming a request kept as denied.
+    #[tokio::test]
+    async fn a_start_revokes_entries_of_requests_that_ended_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, host) = hosting(dir.path()).await;
+        let reference = ask(&host, "req-9").await;
+        stray(&host, "stray-4", &reference);
+        host.clients.fail_writes_for_test(true);
+        assert!(host
+            .decide_connection_request(&reference, "deny")
+            .await
+            .is_err());
+        assert_eq!(
+            store.get(crate::requests::OUTCOMES_KEY).unwrap()[&reference]["status"],
+            "denied"
+        );
+        let backend = Backend::with_detected(crate::backend::Detected {
+            binary: None,
+            reason: None,
+            code: None,
+        });
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
+        let restarted = Host::new(
+            Arc::new(Store::open(dir.path()).unwrap()),
+            SecretBox::new(dir.path()),
+            backend,
+            0,
+            log,
+        );
+        assert_eq!(restarted.clients.by_request(&reference)[0]["revoked"], true);
+        let (clients, _) = reloaded(dir.path());
+        assert_eq!(clients.by_request(&reference)[0]["revoked"], true);
+    }
+
+    /// realtimex-ai-app#3791 review: the owner's Revoke can't be saved. It answers an error and
+    /// changes nothing (listed live, outcome not revoked); once saving works it does.
+    #[tokio::test]
+    async fn a_revoke_that_cannot_be_saved_errors_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, host) = hosting(dir.path()).await;
+        let reference = ask(&host, "req-10").await;
+        let answer = host
+            .decide_connection_request(&reference, "allow-view")
+            .await
+            .unwrap();
+        let id = answer["client"]["id"].as_str().unwrap().to_string();
+        host.clients.fail_writes_for_test(true);
+        let error = host.set_client_revoked(&id, true).await.unwrap_err();
+        assert!(error.status >= 500, "{}", error.status);
+        let listed = host.clients.list();
+        assert_eq!(
+            listed.iter().find(|c| c["id"] == id.as_str()).unwrap()["revoked"],
+            false
+        );
+        let outcome = host.connection_request_outcome(&reference).unwrap();
+        assert_eq!(outcome["clients"][0]["revoked"], false);
+        assert_eq!(outcome["clients"][0]["revokePending"], false);
+        let (clients, _) = reloaded(dir.path());
+        assert_eq!(clients.by_request(&reference)[0]["revoked"], false);
+
+        host.clients.fail_writes_for_test(false);
+        host.set_client_revoked(&id, true).await.unwrap();
+        assert_eq!(
+            host.connection_request_outcome(&reference).unwrap()["clients"][0]["revoked"],
+            true
+        );
+        let (clients, _) = reloaded(dir.path());
+        assert_eq!(clients.by_request(&reference)[0]["revoked"], true);
     }
 
     #[test]
