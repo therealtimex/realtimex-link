@@ -148,6 +148,7 @@ impl Host {
             let settled = log.clone();
             let asked = audit.clone();
             let expired = audit.clone();
+            let revoker = me.clone();
             Host {
                 clients: ClientStore::new(store.clone()),
                 requests: RequestStore::new(
@@ -175,6 +176,12 @@ impl Host {
                             "[remote-control] request from {}: {}",
                             request.client_name, request.status
                         ));
+                        // Ended without an admission: no entry may name it (realtimex-ai-app#3791).
+                        if matches!(request.status.as_str(), "denied" | "withdrawn" | "expired") {
+                            if let Some(host) = revoker.upgrade() {
+                                let _ = host.clients.revoke_by_request(&request.reference);
+                            }
+                        }
                         // Nobody answered within its minute.
                         if request.status == "expired" {
                             expired.note(
@@ -726,7 +733,9 @@ impl Host {
         };
         // The entry is saved (with `admittedByRequest`) while the request is still listed as
         // pending; `allow` then saves the outcome and only then takes it off the list
-        // (realtimex-ai-app#3791).
+        // (realtimex-ai-app#3791). Admitting fails without leaving an entry (`connect` puts the
+        // list back), so only then is the request pending again. A retried allow of the same
+        // request is that same entry, never a second one.
         let admitted = match self.admit_client(
             &who,
             "request",
@@ -753,18 +762,13 @@ impl Host {
         };
         let connected = admitted.body.clone();
         let entry = crate::requests::admitted_client(Some(&connected));
-        match self
+        // The entry is saved: from here the request is allowed, never pending again, even when
+        // its outcome can't be saved yet (that is retried; the entry answers meanwhile).
+        if !self
             .requests
             .allow(&request.reference, grant, admitted.body)
         {
-            Ok(true) => {}
-            Ok(false) => return Err(settled()),
-            // The outcome couldn't be saved: the request stays listed and can be allowed again
-            // (its entry names it, so it's found either way).
-            Err(error) => {
-                self.requests.undecide(&request.reference);
-                return Err(error);
-            }
+            return Err(settled());
         }
         // The owner's answer, then the client's admission (Addendum 1 D3).
         self.note_access(&subject, "allowed", Some(permission));
@@ -788,10 +792,28 @@ impl Host {
 
     /// GET /v1/host/connection-requests/{ref} (realtimex-ai-app#3791): pending, allowed (with
     /// the entry's `id` and `clientId`), denied or expired, kept a day after it settled.
+    ///
+    /// The entries are the truth: when any entry names this request (`admittedByRequest`), it
+    /// was admitted, whatever the kept outcome says. Then `status` is `allowed`, `clients` lists
+    /// every such entry `{ id, clientId, revoked }` oldest first, and `client` is the latest.
+    /// `denied` or `expired` only when no entry names it.
     pub fn connection_request_outcome(&self, reference: &str) -> Result<Value, ApiError> {
-        self.requests
-            .outcome(reference)
-            .ok_or_else(|| ApiError::coded(404, "unknown", "No such connection request"))
+        let kept = self.requests.outcome(reference);
+        let entries = self.clients.by_request(reference);
+        let Some(latest) = entries.last() else {
+            let mut kept = kept
+                .ok_or_else(|| ApiError::coded(404, "unknown", "No such connection request"))?;
+            kept["clients"] = json!([]);
+            return Ok(kept);
+        };
+        let mut outcome = kept.unwrap_or_else(|| json!({ "ref": reference }));
+        outcome["status"] = json!("allowed");
+        if let Some(fields) = outcome.as_object_mut() {
+            fields.remove("reason");
+        }
+        outcome["client"] = json!({ "id": latest["id"], "clientId": latest["clientId"] });
+        outcome["clients"] = json!(entries);
+        Ok(outcome)
     }
 
     /// "Connected" once per session: after SESSION_GAP_MS without requests.
@@ -1879,6 +1901,135 @@ mod tests {
         assert!(outcome.get("client").is_none());
         let (_, requests) = reloaded(dir.path());
         assert_eq!(requests.outcome(&reference).unwrap()["status"], "denied");
+    }
+
+    /// realtimex-ai-app#3791 review: the entry is saved but the allowed outcome can't be. The
+    /// request stays allowed (not pending, not decidable again, deny and withdraw change
+    /// nothing), the outcome route answers the entry, a retried allow makes no second entry, and
+    /// the outcome is saved once writes work again.
+    #[tokio::test]
+    async fn an_admission_survives_a_failed_outcome_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, host) = hosting(dir.path()).await;
+        let reference = ask(&host, "req-4").await;
+        let id = host.requests.find(&reference).unwrap().id;
+        host.requests.fail_outcome_writes_for_test(true);
+        let answer = host
+            .decide_connection_request(&reference, "allow-view")
+            .await
+            .unwrap();
+        assert_eq!(answer["status"], "allowed", "{answer}");
+        let entry = answer["client"].clone();
+        assert!(entry["id"].is_string());
+
+        assert!(host.connection_requests()["requests"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        for decision in ["deny", "allow-view", "allow-control"] {
+            let refused = host
+                .decide_connection_request(&reference, decision)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.status, refused.code.as_deref()),
+                (409, Some("request-settled")),
+                "{decision}"
+            );
+        }
+        assert_eq!(host.requests.withdraw(&id).as_deref(), Some("allowed"));
+        assert_eq!(host.clients.by_request(&reference).len(), 1);
+        assert_eq!(host.clients.by_request(&reference)[0]["revoked"], false);
+
+        // Not on disk yet; the entry answers.
+        assert_eq!(
+            store.get(crate::requests::OUTCOMES_KEY).unwrap()[&reference]["status"],
+            "pending"
+        );
+        let outcome = host.connection_request_outcome(&reference).unwrap();
+        assert_eq!(outcome["status"], "allowed");
+        assert_eq!(outcome["client"], entry);
+        assert_eq!(
+            outcome["clients"],
+            json!([{ "id": entry["id"], "clientId": entry["clientId"], "revoked": false }])
+        );
+
+        // Writes work again: the next access saves it, and a restart reads it back.
+        host.requests.fail_outcome_writes_for_test(false);
+        host.connection_requests();
+        let saved = store.get(crate::requests::OUTCOMES_KEY).unwrap()[&reference].clone();
+        assert_eq!(saved["status"], "allowed");
+        assert_eq!(saved["client"], entry);
+        let (clients, requests) = reloaded(dir.path());
+        assert_eq!(requests.outcome(&reference).unwrap()["client"], entry);
+        assert_eq!(clients.by_request(&reference).len(), 1);
+    }
+
+    /// realtimex-ai-app#3791 review: Link stops while the allowed outcome still can't be saved.
+    /// The next start reports the request allowed with its entry.
+    #[tokio::test]
+    async fn a_restart_after_a_failed_outcome_write_reports_the_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, host) = hosting(dir.path()).await;
+        let reference = ask(&host, "req-7").await;
+        host.requests.fail_outcome_writes_for_test(true);
+        let answer = host
+            .decide_connection_request(&reference, "allow-control")
+            .await
+            .unwrap();
+        let (clients, requests) = reloaded(dir.path());
+        let outcome = requests.outcome(&reference).unwrap();
+        assert_eq!(outcome["status"], "allowed");
+        assert_eq!(outcome["client"], answer["client"]);
+        assert_eq!(clients.by_request(&reference).len(), 1);
+        assert!(requests.pending().is_empty());
+    }
+
+    /// An entry naming `reference`, as a failed write could once have left one.
+    fn stray(host: &Host, client_id: &str, reference: &str) -> crate::clients::Connected {
+        let defaults = json!({ "view": true });
+        host.clients
+            .connect(ConnectRequest {
+                client_id,
+                name: None,
+                machine: None,
+                address: None,
+                default_permissions: &defaults,
+                permissions: None,
+                via: "public",
+                actor: "person",
+                admitted_by: "request",
+                admitted_by_request: Some(reference),
+                new_key: true,
+            })
+            .unwrap()
+            .unwrap()
+    }
+
+    /// realtimex-ai-app#3791 review: an entry naming a request that ended denied or withdrawn
+    /// is revoked, and the outcome route still reports the admission (allowed, revoked) instead
+    /// of a plain denied.
+    #[tokio::test]
+    async fn an_entry_naming_a_request_that_ended_otherwise_is_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, host) = hosting(dir.path()).await;
+        let denied = ask(&host, "req-5").await;
+        let entry = stray(&host, "stray-1", &denied);
+        host.decide_connection_request(&denied, "deny")
+            .await
+            .unwrap();
+        assert!(host.clients.authenticate(&entry.token, None).is_none());
+        let outcome = host.connection_request_outcome(&denied).unwrap();
+        assert_eq!(outcome["status"], "allowed");
+        assert_eq!(outcome["client"]["id"], entry.client["id"]);
+        assert_eq!(outcome["clients"][0]["revoked"], true);
+
+        let withdrawn = ask(&host, "req-6").await;
+        let id = host.requests.find(&withdrawn).unwrap().id;
+        let entry = stray(&host, "stray-2", &withdrawn);
+        host.requests.withdraw(&id);
+        assert!(host.clients.authenticate(&entry.token, None).is_none());
+        assert_eq!(host.clients.by_request(&withdrawn)[0]["revoked"], true);
     }
 
     #[test]

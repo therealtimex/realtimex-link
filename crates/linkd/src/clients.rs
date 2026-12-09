@@ -245,7 +245,16 @@ impl ClientStore {
         let generation = self.generation();
         self.with(|clients| {
             let id = clean_text(Some(&json!(request.client_id)), "");
-            let mut index = if id.is_empty() {
+            // An allow is admitted once (realtimex-ai-app#3791): the entry that request already
+            // made is the one, whatever client ID this call names; never a second.
+            let by_request = request.admitted_by_request.and_then(|reference| {
+                clients
+                    .iter()
+                    .rposition(|c| str_of(c, "admittedByRequest") == reference)
+            });
+            let mut index = if by_request.is_some() {
+                by_request
+            } else if id.is_empty() {
                 None
             } else {
                 clients.iter().position(|c| str_of(c, "clientId") == id)
@@ -255,6 +264,8 @@ impl ClientStore {
                     return Ok(None);
                 }
             }
+            // Put back as it was when saving fails: no entry lives only in memory.
+            let before = clients.clone();
             let now = now_ms();
             let now_iso = iso(chrono::DateTime::from_timestamp_millis(now).unwrap_or_default());
             if index.is_none() {
@@ -331,13 +342,61 @@ impl ClientStore {
                 request.address.map_or(Value::Null, |a| json!(a)),
             );
             let shown = public(client);
-            self.persist(clients)?;
+            if let Err(error) = self.persist(clients) {
+                *clients = before;
+                return Err(error);
+            }
             Ok(Some(Connected {
                 client: shown,
                 token,
                 token_expires_at: expires,
                 client_key,
             }))
+        })
+    }
+
+    /// Every entry an allow of this connection request admitted (`admittedByRequest`, normally
+    /// one), oldest first: `{ id, clientId, revoked }` (realtimex-ai-app#3791).
+    pub fn by_request(&self, reference: &str) -> Vec<Value> {
+        if reference.is_empty() {
+            return Vec::new();
+        }
+        self.with(|clients| {
+            clients
+                .iter()
+                .filter(|c| str_of(c, "admittedByRequest") == reference)
+                .map(|c| {
+                    json!({
+                        "id": str_of(c, "id"),
+                        "clientId": str_of(c, "clientId"),
+                        "revoked": c.get("revoked") == Some(&Value::Bool(true)),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// A request that ended denied, withdrawn or expired admitted nobody: any live entry that
+    /// names it is revoked (realtimex-ai-app#3791). Returns how many.
+    pub fn revoke_by_request(&self, reference: &str) -> Result<usize, ApiError> {
+        if reference.is_empty() {
+            return Ok(0);
+        }
+        self.with(|clients| {
+            let mut revoked = 0;
+            for client in clients.iter_mut() {
+                if str_of(client, "admittedByRequest") == reference
+                    && client.get("revoked") != Some(&Value::Bool(true))
+                {
+                    client.insert("revoked".into(), json!(true));
+                    client.insert("tokens".into(), json!({}));
+                    revoked += 1;
+                }
+            }
+            if revoked > 0 {
+                self.persist(clients)?;
+            }
+            Ok(revoked)
         })
     }
 
@@ -699,6 +758,47 @@ mod tests {
         assert_eq!(by_client("ctl-2")["admittedByRequest"], "ref-1");
         assert_eq!(by_client("ctl-2")["id"], allowed.client["id"]);
         assert!(by_client("ctl-1").get("admittedByRequest").is_none());
+    }
+
+    /// realtimex-ai-app#3791: admitting by the same request again (a retried Allow) is the same
+    /// entry, even naming another client ID; revoking by request ends it.
+    #[test]
+    fn one_request_admits_one_entry() {
+        let (_dir, clients) = store();
+        let defaults = json!({ "view": true });
+        let by = |client_id: &'static str| {
+            clients
+                .connect(ConnectRequest {
+                    client_id,
+                    name: None,
+                    machine: None,
+                    address: None,
+                    default_permissions: &defaults,
+                    permissions: Some(&defaults),
+                    via: "tailnet",
+                    actor: "person",
+                    admitted_by: "request",
+                    admitted_by_request: Some("ref-1"),
+                    new_key: true,
+                })
+                .unwrap()
+        };
+        let first = by("ctl-1").unwrap();
+        let again = by("fresh-uuid").unwrap();
+        assert_eq!(first.client["id"], again.client["id"]);
+        assert_eq!(again.client["clientId"], "ctl-1");
+        assert_eq!(clients.list().len(), 1);
+        assert_eq!(
+            clients.by_request("ref-1"),
+            vec![json!({ "id": first.client["id"], "clientId": "ctl-1", "revoked": false })]
+        );
+        assert!(clients.by_request("ref-2").is_empty());
+        assert_eq!(clients.revoke_by_request("ref-1").unwrap(), 1);
+        assert_eq!(clients.revoke_by_request("ref-1").unwrap(), 0);
+        assert_eq!(clients.by_request("ref-1")[0]["revoked"], true);
+        assert!(clients.authenticate(&first.token, None).is_none());
+        // Revoked: the same request can't bring it back.
+        assert!(by("ctl-1").is_none());
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! naming that client gets a 409.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -88,6 +89,9 @@ pub struct Request {
     pub grant: Option<Value>,
     pub admit: Option<Value>,
     pub decided_at: Option<i64>,
+    /// Allowed, its entry saved, but its outcome not on disk yet (realtimex-ai-app#3791): kept
+    /// in memory past its minute and saved again at every access until that works.
+    pub outcome_unsaved: bool,
 }
 
 impl Request {
@@ -212,6 +216,8 @@ pub struct RequestStore {
     on_settle: Hook,
     /// Where outcomes are kept (`keeping_outcomes`); None keeps them in memory only.
     outcomes: Option<Arc<Store>>,
+    /// Tests: outcome writes fail while this is set.
+    fail_outcome_writes: AtomicBool,
 }
 
 fn request_conflict() -> ApiError {
@@ -239,7 +245,14 @@ impl RequestStore {
             on_create,
             on_settle,
             outcomes: None,
+            fail_outcome_writes: AtomicBool::new(false),
         }
+    }
+
+    /// Tests: make every outcome write fail (true) or work again (false).
+    #[cfg(test)]
+    pub(crate) fn fail_outcome_writes_for_test(&self, fail: bool) {
+        self.fail_outcome_writes.store(fail, Ordering::SeqCst);
     }
 
     /// Keep outcomes in `store` (realtimex-ai-app#3791). Requests that were open when Link
@@ -290,6 +303,9 @@ impl RequestStore {
         let Some(store) = &self.outcomes else {
             return Ok(());
         };
+        if self.fail_outcome_writes.load(Ordering::SeqCst) {
+            return Err(ApiError::new(500, "Could not save the request's outcome"));
+        }
         let mut map = match store.get(OUTCOMES_KEY) {
             Some(Value::Object(map)) => map,
             _ => Map::new(),
@@ -356,10 +372,15 @@ impl RequestStore {
                 let _ = self.save_outcome(request, now);
                 expired.push(request.clone());
             }
+            // An admission whose outcome didn't save: try again now.
+            if request.outcome_unsaved && self.save_outcome(request, now).is_ok() {
+                request.outcome_unsaved = false;
+            }
         }
         state.requests.retain(|_, r| {
-            r.decided_at
-                .is_none_or(|decided| now - decided < SETTLED_TTL_MS)
+            r.outcome_unsaved
+                || r.decided_at
+                    .is_none_or(|decided| now - decided < SETTLED_TTL_MS)
         });
         for request in &expired {
             if let Some(waker) = state.wakers.remove(&request.id) {
@@ -425,6 +446,7 @@ impl RequestStore {
                             grant: None,
                             admit: None,
                             decided_at: None,
+                            outcome_unsaved: false,
                         };
                         // On disk too, so a restart settles it (`keeping_outcomes`).
                         let _ = self.save_outcome(&request, now);
@@ -605,35 +627,49 @@ impl RequestStore {
         admit: Option<Value>,
         strict: bool,
     ) -> Result<bool, ApiError> {
-        let settled = {
+        let (settled, swept) = {
             let mut state = self.lock();
             let now = now_ms();
-            self.sweep(&mut state, now);
-            let Some(request) = state.requests.values_mut().find(|r| matches(r)) else {
-                return Ok(false);
+            let swept = self.sweep(&mut state, now);
+            let found = state
+                .requests
+                .values_mut()
+                .find(|r| matches(r) && from.contains(&r.status.as_str()));
+            let settled = match found {
+                None => Ok(None),
+                Some(request) => {
+                    let mut next = request.clone();
+                    next.status = status.into();
+                    next.decided_at = Some(now);
+                    next.grant = grant;
+                    next.admit = admit;
+                    match self.save_outcome(&next, now) {
+                        Err(error) if strict => Err(error),
+                        saved => {
+                            // An allow's entry is saved already: it stays allowed, and the
+                            // outcome is saved again at the next access (`sweep`).
+                            next.outcome_unsaved = saved.is_err();
+                            *request = next;
+                            Ok(Some(request.clone()))
+                        }
+                    }
+                }
             };
-            if !from.contains(&request.status.as_str()) {
-                return Ok(false);
-            }
-            let mut next = request.clone();
-            next.status = status.into();
-            next.decided_at = Some(now);
-            next.grant = grant;
-            next.admit = admit;
-            if let Err(error) = self.save_outcome(&next, now) {
-                if strict {
-                    return Err(error);
+            if let Ok(Some(settled)) = &settled {
+                if let Some(waker) = state.wakers.remove(&settled.id) {
+                    waker.notify_waiters();
                 }
             }
-            *request = next;
-            let settled = request.clone();
-            if let Some(waker) = state.wakers.remove(&settled.id) {
-                waker.notify_waiters();
-            }
-            settled
+            (settled, swept)
         };
-        (self.on_settle)(&settled);
-        Ok(true)
+        self.settled(swept);
+        match settled? {
+            None => Ok(false),
+            Some(settled) => {
+                (self.on_settle)(&settled);
+                Ok(true)
+            }
+        }
     }
 
     /// The requester gave up (or connected with the password). Idempotent.
@@ -659,17 +695,19 @@ impl RequestStore {
     }
 
     /// Only a request `begin_decision` marked: the admission in `admit` was made for it, and its
-    /// client entry is saved. The request leaves the list only once its outcome (with that
-    /// entry's `id` and `clientId`) is on disk too.
-    pub fn allow(&self, reference: &str, grant: Value, admit: Value) -> Result<bool, ApiError> {
+    /// client entry is saved, so it is allowed from now on whatever happens: it never goes back
+    /// to pending, and deny, withdraw and expiry no longer apply. Its outcome (with that entry's
+    /// `id` and `clientId`) is saved now, or again at each access until that works.
+    pub fn allow(&self, reference: &str, grant: Value, admit: Value) -> bool {
         self.settle(
             |r| r.reference == reference,
             &["deciding"],
             "allowed",
             Some(grant),
             Some(admit),
-            true,
+            false,
         )
+        .unwrap_or(false)
     }
 
     pub fn deny(&self, reference: &str) -> Result<bool, ApiError> {
@@ -738,14 +776,14 @@ mod tests {
         assert_eq!(store.pending().len(), 1);
         assert!(store.pending()[0].get("id").is_none());
         // Allowing needs the decision started first.
-        assert!(!store.allow(&request.reference, json!({}), json!({})).unwrap());
+        assert!(!store.allow(&request.reference, json!({}), json!({})));
         assert!(store.begin_decision(&request.reference).is_some());
         assert!(store.begin_decision(&request.reference).is_none());
         assert!(store.allow(
             &request.reference,
             json!({ "view": true }),
             json!({ "token": "t" })
-        ).unwrap());
+        ));
         assert!(!store.deny(&request.reference).unwrap());
         assert!(
             matches!(store.poll(&request.id, 0).await, Some(Poll::Allowed(admit)) if admit["token"] == "t")
@@ -836,7 +874,7 @@ mod tests {
             &request.reference,
             json!({ "view": true }),
             json!({ "token": "t" })
-        ).unwrap());
+        ));
         assert!(store.poll("not-the-id", 0).await.is_none());
         assert!(
             matches!(store.poll(&request.id, 0).await, Some(Poll::Allowed(admit)) if admit["token"] == "t")
@@ -859,8 +897,8 @@ mod tests {
         // The requester can't withdraw it now, and a second allow finds nothing to start.
         assert_eq!(store.withdraw(&request.id).as_deref(), Some("deciding"));
         assert!(store.begin_decision(&request.reference).is_none());
-        assert!(store.allow(&request.reference, json!({}), json!({ "token": "t" })).unwrap());
-        assert!(!store.allow(&request.reference, json!({}), json!({ "token": "u" })).unwrap());
+        assert!(store.allow(&request.reference, json!({}), json!({ "token": "t" })));
+        assert!(!store.allow(&request.reference, json!({}), json!({ "token": "u" })));
         assert!(!store.deny(&request.reference).unwrap());
     }
 
@@ -889,7 +927,7 @@ mod tests {
             "pending"
         );
         let admit = json!({ "token": "t", "client": { "id": "e1", "clientId": "c1", "name": "Laptop" } });
-        assert!(store.allow(&request.reference, json!({ "view": true }), admit).unwrap());
+        assert!(store.allow(&request.reference, json!({ "view": true }), admit));
         // Off the list, and the outcome on disk names the entry.
         assert!(store.pending().is_empty());
         let on_disk = saved.get(OUTCOMES_KEY).unwrap()[&request.reference].clone();
@@ -913,13 +951,11 @@ mod tests {
         let (denied, _) = ask(&store, "c2", "100.64.0.2").unwrap();
         let (withdrawn, _) = ask(&store, "c3", "100.64.0.3").unwrap();
         store.begin_decision(&allowed.reference).unwrap();
-        store
-            .allow(
-                &allowed.reference,
-                json!({ "view": true }),
-                json!({ "client": { "id": "e1", "clientId": "c1" } }),
-            )
-            .unwrap();
+        assert!(store.allow(
+            &allowed.reference,
+            json!({ "view": true }),
+            json!({ "client": { "id": "e1", "clientId": "c1" } }),
+        ));
         store.deny(&denied.reference).unwrap();
         store.withdraw(&withdrawn.id);
         let check = |store: &RequestStore| {
