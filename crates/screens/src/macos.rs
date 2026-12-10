@@ -37,6 +37,7 @@ use objc2_vision::{
     VNRequestTextRecognitionLevel,
 };
 
+use crate::exclusion::{self, encode_admitted, CaptureOptions, ExclusionSupport};
 use crate::gate::{Busy, Cancelled, Completion, Gate, OpStats, TimedOut};
 use crate::{DisplayInfo, DisplayNotFound, Shot};
 
@@ -419,10 +420,17 @@ fn recognize_text(image: &CGImage) -> Vec<TextLine> {
         .collect()
 }
 
-/// One screenshot through `filter`, at most `max_width` pixels wide, with its text.
-fn shoot(filter: &SCContentFilter, max_width: u32, what: &str, title: String) -> Result<Shot> {
+/// One screenshot through `filter`, at most `max_width` pixels wide, with its text: encoded only
+/// if `options`' admission still holds once the picture is here (realtimex-ai-app#3638).
+fn shoot(
+    filter: &SCContentFilter,
+    max_width: u32,
+    what: &str,
+    title: String,
+    options: &CaptureOptions,
+) -> Result<Shot> {
     let image = capture_image(filter, max_width, what, None)?;
-    shot_of(&image, title)
+    encode_admitted(options, image, |image| shot_of(&image, title))
 }
 
 /// The JPEG, thumbnail and text of a captured picture.
@@ -550,6 +558,26 @@ pub fn capture_listed_window(
     max_width: u32,
     stop: &AtomicBool,
 ) -> Result<Shot> {
+    let none = CaptureOptions::default();
+    capture_listed_window_with_options(id, pid, frame, title, max_width, stop, &none)
+}
+
+/// [`capture_listed_window`] for a caller that keeps windows out of its screenshots
+/// (realtimex-ai-app#3638). The single-window filter already shows that window alone, so the
+/// windows to exclude are not listed: the window asked for must not be one of them
+/// ([`TargetExcluded`](crate::ExclusionError::TargetExcluded)), and the admission is asked once
+/// the picture is here. The binding is shared with [`capture_listed_window`]: it names the
+/// window to shoot, nothing of the policy.
+pub fn capture_listed_window_with_options(
+    id: u32,
+    pid: i32,
+    frame: [f64; 4],
+    title: &str,
+    max_width: u32,
+    stop: &AtomicBool,
+    options: &CaptureOptions,
+) -> Result<Shot> {
+    exclusion::mac_policy(options.excluded(), Some(id), supported())?;
     let window = bound_window(id, pid, frame, stop)?;
     let filter = unsafe {
         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
@@ -560,7 +588,7 @@ pub fn capture_listed_window(
                 unbind(id);
             }
         })?;
-    shot_of(&image, title.to_string())
+    encode_admitted(options, image, |image| shot_of(&image, title.to_string()))
 }
 
 fn bound_window(
@@ -611,6 +639,18 @@ fn same_frame(a: &[f64; 4], b: &[f64; 4]) -> bool {
 
 /// Screenshot one window at most `max_width` pixels wide.
 pub fn capture_window(id: u32, max_width: u32) -> Result<Shot> {
+    capture_window_with_options(id, max_width, &CaptureOptions::default())
+}
+
+/// [`capture_window`] for a caller that keeps windows out of its screenshots
+/// (realtimex-ai-app#3638): the single-window filter shows that window alone, so the window
+/// asked for must only not be one of them, and nothing is listed to find them.
+pub fn capture_window_with_options(
+    id: u32,
+    max_width: u32,
+    options: &CaptureOptions,
+) -> Result<Shot> {
+    exclusion::mac_policy(options.excluded(), Some(id), supported())?;
     let window = recent_content()?
         .0
         .into_iter()
@@ -622,7 +662,7 @@ pub fn capture_window(id: u32, max_width: u32) -> Result<Shot> {
     let filter = unsafe {
         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
     };
-    shoot(&filter, max_width, &format!("window {id}"), title)
+    shoot(&filter, max_width, &format!("window {id}"), title, options)
 }
 
 /// Screenshot the main display (what a presenting user most often shares), at most `max_width`
@@ -634,8 +674,80 @@ pub fn capture_display(max_width: u32) -> Result<Shot> {
 /// Screenshot `display` (an id from [`displays`]; None: the main display), at most `max_width`
 /// pixels wide. A display that isn't attached is [`DisplayNotFound`], never another one.
 pub fn capture_display_on(display: Option<&str>, max_width: u32) -> Result<Shot> {
-    let (filter, _) = display_filter(display_number(display)?)?;
-    shoot(&filter, max_width, "the display", "display".into())
+    capture_display_on_with_options(display, max_width, &CaptureOptions::default())
+}
+
+/// [`capture_display_on`] without `options`' windows (realtimex-ai-app#3638). With none, it is
+/// the same capture (and reuses a recent window list the same way). With some, each is resolved
+/// in a fresh window list, owned by its process, and left out by the display filter itself; if
+/// any can't be, nothing is captured: never a filter without it, or another capture path.
+pub fn capture_display_on_with_options(
+    display: Option<&str>,
+    max_width: u32,
+    options: &CaptureOptions,
+) -> Result<Shot> {
+    let number = display_number(display)?;
+    let filter = if options.excluded().is_empty() {
+        display_filter(number)?.0
+    } else {
+        excluding_display_filter(number, options)?
+    };
+    shoot(&filter, max_width, "the display", "display".into(), options)
+}
+
+/// How screenshots here keep windows out: the display filter's excluded windows, from macOS 14
+/// (SCScreenshotManager); none before.
+pub fn exclusion_support() -> ExclusionSupport {
+    if supported() {
+        ExclusionSupport {
+            mechanism: "screencapturekit-exclude",
+            display: true,
+            window: true,
+        }
+    } else {
+        exclusion::NO_SUPPORT
+    }
+}
+
+/// Whether every window in `options` could be kept out now: each listed in a fresh window list
+/// (all windows, on screen or not) and owned by its process. Captures nothing.
+pub fn validate_exclusions(options: &CaptureOptions) -> Result<()> {
+    let windows = exclusion::mac_policy(options.excluded(), None, supported())?;
+    if !windows.is_empty() {
+        resolve_windows(&windows, &shareable_content()?.0)?;
+    }
+    Ok(())
+}
+
+/// The filter of `display` (picked as [`display_filter`] does) with `options`' windows left out.
+/// Always from a fresh list: a window must be the one named now, not 2 s ago.
+fn excluding_display_filter(
+    display: Option<u32>,
+    options: &CaptureOptions,
+) -> Result<Retained<SCContentFilter>> {
+    let windows = exclusion::mac_policy(options.excluded(), None, supported())?;
+    let content = shareable_content()?;
+    let excluded = resolve_windows(&windows, &content.0)?;
+    let found = pick_display(&content.1, display)?;
+    Ok(unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            found,
+            &NSArray::from_retained_slice(&excluded),
+        )
+    })
+}
+
+/// `windows` (id, pid) in `listed`, each owned by its process.
+fn resolve_windows(
+    windows: &[(u32, i32)],
+    listed: &[Retained<SCWindow>],
+) -> Result<Vec<Retained<SCWindow>>> {
+    Ok(exclusion::resolve_mac(windows, |id| {
+        let window = listed.iter().find(|w| unsafe { w.windowID() } == id)?;
+        let owner = unsafe { window.owningApplication() }.map(|a| unsafe { a.processID() });
+        Some((window.clone(), owner))
+    })?)
 }
 
 /// A display id as CoreGraphics numbers it; anything else names no display here.
@@ -651,26 +763,14 @@ pub(crate) fn display_number(display: Option<&str>) -> Result<Option<u32>> {
 
 /// The filter of `display` and its id: the one named, or for None the main display, else the
 /// first one. A named display missing from a recent list is looked for in a fresh one before it
-/// counts as gone (it may have just been attached).
+/// counts as gone (it may have just been attached). It excludes no window: for the live view
+/// and screenshots without exclusions only (see [`excluding_display_filter`]).
 pub(crate) fn display_filter(display: Option<u32>) -> Result<(Retained<SCContentFilter>, u32)> {
     let displays = match display {
         Some(id) if !has_display(&recent_content()?.1, id) => shareable_content()?.1,
         _ => recent_content()?.1,
     };
-    let found = match display {
-        Some(id) => displays
-            .iter()
-            .find(|d| unsafe { d.displayID() } == id)
-            .ok_or_else(|| anyhow::Error::from(DisplayNotFound(id.to_string())))?,
-        None => {
-            let main = CGMainDisplayID();
-            displays
-                .iter()
-                .find(|d| unsafe { d.displayID() } == main)
-                .or(displays.first())
-                .ok_or_else(|| anyhow!("no display to screenshot"))?
-        }
-    };
+    let found = pick_display(&displays, display)?;
     let filter = unsafe {
         SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
@@ -679,6 +779,27 @@ pub(crate) fn display_filter(display: Option<u32>) -> Result<(Retained<SCContent
         )
     };
     Ok((filter, unsafe { found.displayID() }))
+}
+
+/// `display` in `displays`, or for None the main display, else the first one.
+fn pick_display(
+    displays: &[Retained<SCDisplay>],
+    display: Option<u32>,
+) -> Result<&Retained<SCDisplay>> {
+    match display {
+        Some(id) => displays
+            .iter()
+            .find(|d| unsafe { d.displayID() } == id)
+            .ok_or_else(|| anyhow::Error::from(DisplayNotFound(id.to_string()))),
+        None => {
+            let main = CGMainDisplayID();
+            displays
+                .iter()
+                .find(|d| unsafe { d.displayID() } == main)
+                .or(displays.first())
+                .ok_or_else(|| anyhow!("no display to screenshot"))
+        }
+    }
 }
 
 fn has_display(displays: &[Retained<SCDisplay>], id: u32) -> bool {
@@ -843,5 +964,78 @@ mod tests {
         assert!(!agent_window(false, ""));
         assert!(agent_window(false, "fixture.txt"));
         assert!(agent_window(true, ""));
+    }
+
+    /// The checks that need no window list come before any ScreenCaptureKit request
+    /// (realtimex-ai-app#3638): these windows don't exist, so a listing or a capture would have
+    /// failed otherwise. Needs no Screen Recording permission.
+    #[test]
+    fn exclusion_checks_run_before_anything_is_listed_or_captured() {
+        use crate::{ExcludedWindow, ExclusionError};
+        let id = u32::MAX - 7;
+        let options = CaptureOptions::excluding([ExcludedWindow::MacWindow {
+            window_id: id,
+            pid: i32::MAX,
+        }]);
+        let refused = |result: Result<Shot>| result.err().and_then(|e| e.downcast().ok());
+        let expected = if supported() {
+            ExclusionError::TargetExcluded
+        } else {
+            ExclusionError::Unavailable {
+                reason: exclusion::MACOS_TOO_OLD,
+            }
+        };
+        assert_eq!(
+            refused(capture_window_with_options(id, 640, &options)),
+            Some(expected.clone())
+        );
+        let stop = AtomicBool::new(false);
+        let frame = [0.0, 0.0, 640.0, 480.0];
+        assert_eq!(
+            refused(capture_listed_window_with_options(
+                id, 1, frame, "", 640, &stop, &options
+            )),
+            Some(expected)
+        );
+
+        let windows_identity = ExcludedWindow::Hwnd { hwnd: 1, pid: 1 };
+        let options = CaptureOptions::excluding([windows_identity.clone()]);
+        let stale = if supported() {
+            ExclusionError::Stale {
+                window: windows_identity,
+                reason: exclusion::WRONG_PLATFORM_IDENTITY,
+            }
+        } else {
+            ExclusionError::Unavailable {
+                reason: exclusion::MACOS_TOO_OLD,
+            }
+        };
+        assert_eq!(
+            refused(capture_display_on_with_options(None, 640, &options)),
+            Some(stale.clone())
+        );
+        assert_eq!(
+            validate_exclusions(&options)
+                .err()
+                .and_then(|e| e.downcast().ok()),
+            Some(stale)
+        );
+        // Nothing to keep out: nothing to check, and nothing listed.
+        assert!(validate_exclusions(&CaptureOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn exclusion_is_supported_where_screenshots_are() {
+        let support = exclusion_support();
+        assert_eq!(support.display, supported());
+        assert_eq!(support.window, supported());
+        assert_eq!(
+            support.mechanism,
+            if supported() {
+                "screencapturekit-exclude"
+            } else {
+                "none"
+            }
+        );
     }
 }

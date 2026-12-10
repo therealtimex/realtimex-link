@@ -4,6 +4,8 @@
 //! check scans this package with the recorder).
 
 pub mod display;
+/// Windows kept out of screenshots (realtimex-ai-app#3638).
+pub mod exclusion;
 pub mod image;
 pub mod text;
 pub mod window;
@@ -11,6 +13,7 @@ pub mod window;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 pub use display::{find_display, sort_displays, DisplayInfo, DisplayNotFound, DisplayUnavailable};
+pub use exclusion::{CaptureOptions, ExcludedWindow, ExclusionError, ExclusionSupport};
 pub use window::WindowInfo;
 
 /// One window screenshot, ready to keep or drop.
@@ -88,6 +91,24 @@ pub use macos::{
     displays, init_window_server,
 };
 
+/// Screenshots that keep a caller's windows out (realtimex-ai-app#3638): still shots only; the
+/// live view's frames never take part.
+#[cfg(target_os = "macos")]
+pub use macos::{
+    capture_display_on_with_options, capture_window_with_options, exclusion_support,
+    validate_exclusions,
+};
+#[cfg(windows)]
+pub use win::{
+    capture_display_on_with_options, capture_window_with_options, exclusion_support,
+    validate_exclusions,
+};
+#[cfg(target_os = "linux")]
+pub use x11::{
+    capture_display_on_with_options, capture_window_with_options, exclusion_support,
+    validate_exclusions,
+};
+
 /// A native capture request this process gave up on that has not answered for so long that it
 /// never will, and how long it has been outstanding. While there is one, this process's
 /// screenshots are refused; only ending the process frees them.
@@ -143,4 +164,36 @@ pub fn capture_display_frame_on(_display: Option<&str>, max_width: u32) -> anyho
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn displays() -> anyhow::Result<Vec<DisplayInfo>> {
     Ok(Vec::new())
+}
+
+/// No window can be kept out on other platforms.
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+pub fn exclusion_support() -> ExclusionSupport {
+    exclusion::NO_SUPPORT
+}
+
+/// Only an empty set is valid on other platforms.
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+pub fn validate_exclusions(options: &CaptureOptions) -> anyhow::Result<()> {
+    Ok(exclusion::unsupported(options)?)
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+pub fn capture_display_on_with_options(
+    display: Option<&str>,
+    max_width: u32,
+    options: &CaptureOptions,
+) -> anyhow::Result<Shot> {
+    exclusion::unsupported(options)?;
+    capture_display_on(display, max_width)
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+pub fn capture_window_with_options(
+    _id: u32,
+    _max_width: u32,
+    options: &CaptureOptions,
+) -> anyhow::Result<Shot> {
+    exclusion::unsupported(options)?;
+    anyhow::bail!("window screenshots are not supported on this platform yet")
 }

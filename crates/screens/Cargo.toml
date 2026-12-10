@@ -16,6 +16,11 @@ anyhow.workspace = true
 jpeg-encoder = "0.7"
 serde.workspace = true
 
+[dev-dependencies]
+# The exclusion identities' JSON round trip, and the live exclusion test's fixture output
+# (realtimex-ai-app#3638); already in the workspace.
+serde_json.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 # The live view's display stream (macos_stream.rs, #2683).
@@ -39,4 +44,4 @@ libc.workspace = true
 x11rb = { version = "0.14", default-features = false, features = ["randr", "shm"] }
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Devices_Display", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Foundation", "Foundation_Collections", "Graphics_Imaging", "Media_Ocr", "Security_Cryptography", "Storage_Streams"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Devices_Display", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Foundation", "Foundation_Collections", "Graphics_Imaging", "Media_Ocr", "Security_Cryptography", "Storage_Streams"] }

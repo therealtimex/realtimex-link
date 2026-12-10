@@ -13,11 +13,12 @@ use crate::image::{encode_jpeg_bgra, thumbnail_bgra, Bgra};
 use crate::text::TextLine;
 use crate::window::WindowInfo;
 use anyhow::{bail, Result};
+use windows::core::w;
 use windows::core::BOOL;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -34,16 +35,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetWindowDpiAwarenessContext, SetProcessDpiAwarenessContext,
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
-    SM_CXSCREEN, SM_CYSCREEN,
+    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CYSCREEN,
 };
 
+use crate::exclusion::{self, encode_admitted, CaptureOptions, ExclusionSupport, HwndState};
 use crate::procs;
 use crate::{DisplayInfo, DisplayNotFound, Shot};
 
@@ -171,7 +174,19 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
 
 /// Screenshot one window, at most `max_width` pixels wide.
 pub fn capture_window(id: u32, max_width: u32) -> Result<Shot> {
+    capture_window_with_options(id, max_width, &CaptureOptions::default())
+}
+
+/// [`capture_window`] for a caller that keeps windows out of its screenshots
+/// (realtimex-ai-app#3638): PrintWindow draws that window alone, so the window asked for must only
+/// not be one of them; each is still checked as for a display capture ([`validate_exclusions`]).
+pub fn capture_window_with_options(
+    id: u32,
+    max_width: u32,
+    options: &CaptureOptions,
+) -> Result<Shot> {
     init();
+    check_exclusions(options, Some(id))?;
     let hwnd = hwnd_of(id);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         bail!("window {id} is gone");
@@ -232,7 +247,7 @@ pub fn capture_window(id: u32, max_width: u32) -> Result<Shot> {
                     stride,
                     data: &data[offset..],
                 };
-                shot_from(&img, max_width, title(hwnd))
+                encode_admitted(options, &img, |img| shot_from(img, max_width, title(hwnd)))
             } else {
                 Err(anyhow::anyhow!("PrintWindow failed for window {id}"))
             };
@@ -266,8 +281,96 @@ pub fn capture_display(max_width: u32) -> Result<Shot> {
 /// Screenshot `display` (a GDI device name from [`displays`]; None: the primary monitor). A
 /// monitor that isn't attached is [`DisplayNotFound`], never another one.
 pub fn capture_display_on(display: Option<&str>, max_width: u32) -> Result<Shot> {
+    capture_display_on_with_options(display, max_width, &CaptureOptions::default())
+}
+
+/// [`capture_display_on`] without `options`' windows (realtimex-ai-app#3638): the same GDI copy,
+/// which leaves out windows whose display affinity is WDA_EXCLUDEFROMCAPTURE. So each must have
+/// it, be alive and be owned by its process, checked first; if any isn't, nothing is captured.
+/// Never Desktop Duplication: a still shot has one backend.
+pub fn capture_display_on_with_options(
+    display: Option<&str>,
+    max_width: u32,
+    options: &CaptureOptions,
+) -> Result<Shot> {
+    check_exclusions(options, None)?;
     let area = monitor_area(display)?;
-    with_display(area, |img| shot_from(img, max_width, "display".into()))
+    with_display(area, |img| {
+        encode_admitted(options, img, |img| {
+            shot_from(img, max_width, "display".into())
+        })
+    })
+}
+
+/// How still shots here keep windows out: WDA_EXCLUDEFROMCAPTURE, from Windows 10 2004.
+pub fn exclusion_support() -> ExclusionSupport {
+    match os_build() {
+        Some(build) if build >= exclusion::MIN_WINDOWS_BUILD => ExclusionSupport {
+            mechanism: "wda-excludefromcapture",
+            display: true,
+            window: true,
+        },
+        _ => exclusion::NO_SUPPORT,
+    }
+}
+
+/// Whether every window in `options` could be kept out now: alive, owned by its process and
+/// with WDA_EXCLUDEFROMCAPTURE set, on a build that has it. Captures nothing.
+pub fn validate_exclusions(options: &CaptureOptions) -> Result<()> {
+    check_exclusions(options, None)
+}
+
+/// `options`' windows checked against what Windows says of each now (none for an empty set).
+fn check_exclusions(options: &CaptureOptions, target: Option<u32>) -> Result<()> {
+    if options.excluded().is_empty() {
+        return Ok(());
+    }
+    Ok(exclusion::check_hwnds(
+        options.excluded(),
+        target,
+        os_build(),
+        hwnd_state,
+    )?)
+}
+
+/// What Windows says of `hwnd` (the whole 64-bit value); None if it isn't a window.
+fn hwnd_state(hwnd: u64) -> Option<HwndState> {
+    let hwnd = HWND(usize::try_from(hwnd).ok()? as *mut c_void);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // No thread: the window went in between.
+    if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 {
+        return None;
+    }
+    let mut affinity = 0u32;
+    let affinity = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }
+        .ok()
+        .map(|()| affinity);
+    Some(HwndState { pid, affinity })
+}
+
+/// The OS build number (CurrentBuildNumber in the registry): GetVersionEx answers what the
+/// executable's manifest claims, and RtlGetVersion would be a lookup by name.
+fn os_build() -> Option<u32> {
+    let mut text = [0u16; 32];
+    let mut size = size_of_val(&text) as u32;
+    let error = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if error != ERROR_SUCCESS {
+        return None;
+    }
+    wide_text(&text).trim().parse().ok()
 }
 
 /// The same picture as [`capture_display`], as a live-view video frame: from Desktop Duplication
