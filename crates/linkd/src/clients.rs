@@ -3,7 +3,8 @@
 //! allowed again. Clients are kept as the JSON objects RealTimeX saved, so its list moves over
 //! unchanged.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
@@ -142,6 +143,9 @@ pub struct ConnectRequest<'a> {
     pub via: &'a str,
     pub actor: &'a str,
     pub admitted_by: &'a str,
+    /// The connection request (its `ref`) whose allow admits this client: saved on the entry
+    /// as `admittedByRequest` (realtimex-ai-app#3791). None for any other admission.
+    pub admitted_by_request: Option<&'a str>,
     pub new_key: bool,
 }
 
@@ -191,6 +195,11 @@ pub struct ClientStore {
     /// The host's current password generation: a password change makes older client keys stop working.
     pub key_generation: AtomicI64,
     token_ttl_ms: i64,
+    /// Requests (`ref`) whose entries must be revoked but couldn't be saved revoked yet
+    /// (realtimex-ai-app#3791): tried again at every access until saving works.
+    unsaved_revocations: Mutex<BTreeSet<String>>,
+    /// Tests: saving the list fails while this is set.
+    fail_writes: AtomicBool,
 }
 
 fn not_found() -> ApiError {
@@ -205,7 +214,39 @@ impl ClientStore {
             last_usage_save: AtomicI64::new(0),
             key_generation: AtomicI64::new(0),
             token_ttl_ms: TOKEN_TTL_MS,
+            unsaved_revocations: Mutex::new(BTreeSet::new()),
+            fail_writes: AtomicBool::new(false),
         }
+    }
+
+    /// Tests: make saving the list fail (true) or work again (false).
+    #[cfg(test)]
+    pub(crate) fn fail_writes_for_test(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.unsaved_revocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Change the list transactionally: `change` works on a copy, which is saved and only then
+    /// becomes the list. When saving fails the list stays as it was (as on disk) and the error
+    /// is the answer. A change that changes nothing saves nothing.
+    fn mutate<T>(
+        &self,
+        change: impl FnOnce(&mut Vec<Client>) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        self.with(|clients| {
+            let mut next = clients.clone();
+            let answer = change(&mut next)?;
+            if next != *clients {
+                self.persist(&next)?;
+                *clients = next;
+            }
+            Ok(answer)
+        })
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Vec<Client>) -> T) -> T {
@@ -220,10 +261,30 @@ impl ClientStore {
                 .collect(),
             _ => Vec::new(),
         });
+        self.retry_revocations(clients);
         f(clients)
     }
 
+    /// Revocations that couldn't be saved: saved now if writing works again.
+    fn retry_revocations(&self, clients: &mut Vec<Client>) {
+        let mut unsaved = self.unsaved();
+        if unsaved.is_empty() {
+            return;
+        }
+        let mut next = clients.clone();
+        for reference in unsaved.iter() {
+            revoke_entries(&mut next, reference);
+        }
+        if next == *clients || self.persist(&next).is_ok() {
+            *clients = next;
+            unsaved.clear();
+        }
+    }
+
     fn persist(&self, clients: &[Client]) -> Result<(), ApiError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(ApiError::new(500, "Could not save the clients"));
+        }
         let list = Value::Array(clients.iter().cloned().map(Value::Object).collect());
         self.store.set(STORE_KEY, &list).map_err(ApiError::from)
     }
@@ -240,9 +301,18 @@ impl ClientStore {
     /// admission, after a password change, or when `new_key` asks for one. None: revoked.
     pub fn connect(&self, request: ConnectRequest<'_>) -> Result<Option<Connected>, ApiError> {
         let generation = self.generation();
-        self.with(|clients| {
+        self.mutate(|clients| {
             let id = clean_text(Some(&json!(request.client_id)), "");
-            let mut index = if id.is_empty() {
+            // An allow is admitted once (realtimex-ai-app#3791): the entry that request already
+            // made is the one, whatever client ID this call names; never a second.
+            let by_request = request.admitted_by_request.and_then(|reference| {
+                clients
+                    .iter()
+                    .rposition(|c| str_of(c, "admittedByRequest") == reference)
+            });
+            let mut index = if by_request.is_some() {
+                by_request
+            } else if id.is_empty() {
                 None
             } else {
                 clients.iter().position(|c| str_of(c, "clientId") == id)
@@ -252,6 +322,7 @@ impl ClientStore {
                     return Ok(None);
                 }
             }
+            // On a copy (`mutate`): when saving fails no entry lives only in memory.
             let now = now_ms();
             let now_iso = iso(chrono::DateTime::from_timestamp_millis(now).unwrap_or_default());
             if index.is_none() {
@@ -277,6 +348,12 @@ impl ClientStore {
                 index = Some(clients.len() - 1);
             }
             let client = &mut clients[index.unwrap_or_default()];
+            // The request this entry was admitted by, so RealTimeX can tie an allow to exactly
+            // this entry after a lost answer or a restart (realtimex-ai-app#3791). Other
+            // admissions (password, client key, account) leave it as it is.
+            if let Some(reference) = request.admitted_by_request {
+                client.insert("admittedByRequest".into(), json!(reference));
+            }
             // An explicit grant (the owner's approval) is the current decision.
             if let Some(permissions) = request.permissions {
                 client.insert("permissions".into(), normalize_permissions(permissions));
@@ -322,7 +399,6 @@ impl ClientStore {
                 request.address.map_or(Value::Null, |a| json!(a)),
             );
             let shown = public(client);
-            self.persist(clients)?;
             Ok(Some(Connected {
                 client: shown,
                 token,
@@ -330,6 +406,46 @@ impl ClientStore {
                 client_key,
             }))
         })
+    }
+
+    /// Every entry an allow of this connection request admitted (`admittedByRequest`, normally
+    /// one), oldest first: `{ id, clientId, revoked, revokePending }` (realtimex-ai-app#3791).
+    /// `revoked` is what is saved; `revokePending`: it must be revoked, but saving that hasn't
+    /// worked yet (tried again at every access).
+    pub fn by_request(&self, reference: &str) -> Vec<Value> {
+        if reference.is_empty() {
+            return Vec::new();
+        }
+        self.with(|clients| {
+            let pending = self.unsaved().contains(reference);
+            clients
+                .iter()
+                .filter(|c| str_of(c, "admittedByRequest") == reference)
+                .map(|c| {
+                    let revoked = c.get("revoked") == Some(&Value::Bool(true));
+                    json!({
+                        "id": str_of(c, "id"),
+                        "clientId": str_of(c, "clientId"),
+                        "revoked": revoked,
+                        "revokePending": pending && !revoked,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// A request that ended denied, withdrawn or expired admitted nobody: any live entry that
+    /// names it is revoked (realtimex-ai-app#3791). Returns how many. When saving fails nothing
+    /// changes yet: the revocation is kept and tried again at every access (`revokePending`).
+    pub fn revoke_by_request(&self, reference: &str) -> Result<usize, ApiError> {
+        if reference.is_empty() {
+            return Ok(0);
+        }
+        let revoked = self.mutate(|clients| Ok(revoke_entries(clients, reference)));
+        if revoked.is_err() {
+            self.unsaved().insert(reference.to_string());
+        }
+        revoked
     }
 
     /// The client a client key belongs to, or None for an unknown key.
@@ -435,15 +551,13 @@ impl ClientStore {
     }
 
     fn update(&self, id: &str, change: impl FnOnce(&mut Client)) -> Result<Value, ApiError> {
-        self.with(|clients| {
+        self.mutate(|clients| {
             let client = clients
                 .iter_mut()
                 .find(|c| str_of(c, "id") == id)
                 .ok_or_else(not_found)?;
             change(client);
-            let shown = public(client);
-            self.persist(clients)?;
-            Ok(shown)
+            Ok(public(client))
         })
     }
 
@@ -471,23 +585,23 @@ impl ClientStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), ApiError> {
-        self.with(|clients| {
+        self.mutate(|clients| {
             let before = clients.len();
             clients.retain(|c| str_of(c, "id") != id);
             if clients.len() == before {
                 return Err(not_found());
             }
-            self.persist(clients)
+            Ok(())
         })
     }
 
     /// After a password change: every client must sign in again with the new one.
     pub fn sign_out_all(&self) -> Result<(), ApiError> {
-        self.with(|clients| {
+        self.mutate(|clients| {
             for client in clients.iter_mut() {
                 client.insert("tokens".into(), json!({}));
             }
-            self.persist(clients)
+            Ok(())
         })
     }
 
@@ -502,6 +616,21 @@ impl ClientStore {
                 .is_some_and(|(index, actor)| expired(&clients[index]["tokens"][actor], now_ms()))
         })
     }
+}
+
+/// Revoke every live entry admitted by this request; how many.
+fn revoke_entries(clients: &mut [Client], reference: &str) -> usize {
+    let mut revoked = 0;
+    for client in clients.iter_mut() {
+        if str_of(client, "admittedByRequest") == reference
+            && client.get("revoked") != Some(&Value::Bool(true))
+        {
+            client.insert("revoked".into(), json!(true));
+            client.insert("tokens".into(), json!({}));
+            revoked += 1;
+        }
+    }
+    revoked
 }
 
 #[cfg(test)]
@@ -531,6 +660,7 @@ mod tests {
                 via: "tailnet",
                 actor,
                 admitted_by: "password",
+                admitted_by_request: None,
                 new_key: false,
             })
             .unwrap()
@@ -591,6 +721,7 @@ mod tests {
                 via: "tailnet",
                 actor: "person",
                 admitted_by: "password",
+                admitted_by_request: None,
                 new_key: false,
             })
             .unwrap()
@@ -645,6 +776,149 @@ mod tests {
             // Known and expired: the controller is told to sign in again.
             assert!(clients.token_expired(token), "{token}");
         }
+    }
+
+    /// realtimex-ai-app#3791: an entry an allowed request made names that request, in the list
+    /// and after a restart (a new store reads it back); a password admission names none.
+    #[test]
+    fn an_entry_admitted_by_a_request_names_it_after_a_reload() {
+        let (dir, clients) = store();
+        let defaults = json!({ "view": true });
+        let password = connect(&clients, "ctl-1", "person", &defaults);
+        assert!(password.client.get("admittedByRequest").is_none());
+        let allowed = clients
+            .connect(ConnectRequest {
+                client_id: "ctl-2",
+                name: Some(&json!("Laptop")),
+                machine: None,
+                address: None,
+                default_permissions: &defaults,
+                permissions: Some(&json!({ "view": true, "control": false })),
+                via: "tailnet",
+                actor: "person",
+                admitted_by: "request",
+                admitted_by_request: Some("ref-1"),
+                new_key: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(allowed.client["admittedByRequest"], "ref-1");
+        // A later password sign-in of that entry keeps it; of the other one adds none.
+        connect(&clients, "ctl-2", "agent", &defaults);
+        connect(&clients, "ctl-1", "agent", &defaults);
+
+        let reloaded = ClientStore::new(Arc::new(Store::open(dir.path()).unwrap()));
+        let listed = reloaded.list();
+        let by_client = |id: &str| {
+            listed
+                .iter()
+                .find(|c| c["clientId"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(by_client("ctl-2")["admittedByRequest"], "ref-1");
+        assert_eq!(by_client("ctl-2")["id"], allowed.client["id"]);
+        assert!(by_client("ctl-1").get("admittedByRequest").is_none());
+    }
+
+    /// realtimex-ai-app#3791: admitting by the same request again (a retried Allow) is the same
+    /// entry, even naming another client ID; revoking by request ends it.
+    #[test]
+    fn one_request_admits_one_entry() {
+        let (_dir, clients) = store();
+        let defaults = json!({ "view": true });
+        let by = |client_id: &'static str| {
+            clients
+                .connect(ConnectRequest {
+                    client_id,
+                    name: None,
+                    machine: None,
+                    address: None,
+                    default_permissions: &defaults,
+                    permissions: Some(&defaults),
+                    via: "tailnet",
+                    actor: "person",
+                    admitted_by: "request",
+                    admitted_by_request: Some("ref-1"),
+                    new_key: true,
+                })
+                .unwrap()
+        };
+        let first = by("ctl-1").unwrap();
+        let again = by("fresh-uuid").unwrap();
+        assert_eq!(first.client["id"], again.client["id"]);
+        assert_eq!(again.client["clientId"], "ctl-1");
+        assert_eq!(clients.list().len(), 1);
+        assert_eq!(
+            clients.by_request("ref-1"),
+            vec![json!({ "id": first.client["id"], "clientId": "ctl-1", "revoked": false, "revokePending": false })]
+        );
+        assert!(clients.by_request("ref-2").is_empty());
+        assert_eq!(clients.revoke_by_request("ref-1").unwrap(), 1);
+        assert_eq!(clients.revoke_by_request("ref-1").unwrap(), 0);
+        assert_eq!(clients.by_request("ref-1")[0]["revoked"], true);
+        assert!(clients.authenticate(&first.token, None).is_none());
+        // Revoked: the same request can't bring it back.
+        assert!(by("ctl-1").is_none());
+    }
+
+    /// realtimex-ai-app#3791 review: every change is saved before it shows. When saving fails,
+    /// connect leaves no entry and issues nothing, and permissions, sign-out, revoke and remove
+    /// change nothing; each answers the error. Once saving works they do, on disk too.
+    #[test]
+    fn a_change_that_cannot_be_saved_changes_nothing() {
+        let (dir, clients) = store();
+        let defaults = json!({ "view": true });
+        let saved = connect(&clients, "ctl-1", "person", &defaults);
+        let id = saved.client["id"].as_str().unwrap().to_string();
+        clients.fail_writes_for_test(true);
+        let admitted = clients.connect(ConnectRequest {
+            client_id: "ctl-2",
+            name: None,
+            machine: None,
+            address: None,
+            default_permissions: &defaults,
+            permissions: Some(&defaults),
+            via: "tailnet",
+            actor: "person",
+            admitted_by: "request",
+            admitted_by_request: Some("ref-9"),
+            new_key: true,
+        });
+        assert!(matches!(admitted, Err(error) if error.status == 500));
+        assert!(clients.by_request("ref-9").is_empty());
+        assert!(clients.by_client_id("ctl-2").is_none());
+        // A sign-in of the saved one: no new token works.
+        let again = clients.connect(ConnectRequest {
+            client_id: "ctl-1",
+            name: None,
+            machine: None,
+            address: None,
+            default_permissions: &defaults,
+            permissions: None,
+            via: "tailnet",
+            actor: "agent",
+            admitted_by: "password",
+            admitted_by_request: None,
+            new_key: false,
+        });
+        assert!(again.is_err());
+        let before = clients.list();
+        assert!(clients.set_revoked(&id, true).is_err());
+        assert!(clients
+            .set_permissions(&id, &json!({ "control": true }))
+            .is_err());
+        assert!(clients.sign_out(&id).is_err());
+        assert!(clients.sign_out_all().is_err());
+        assert!(clients.remove(&id).is_err());
+        assert_eq!(clients.list(), before);
+        assert!(clients.authenticate(&saved.token, None).is_some());
+
+        clients.fail_writes_for_test(false);
+        clients.set_revoked(&id, true).unwrap();
+        let reloaded = ClientStore::new(Arc::new(Store::open(dir.path()).unwrap()));
+        assert_eq!(reloaded.list()[0]["revoked"], true);
+        assert_eq!(reloaded.list().len(), 1);
     }
 
     #[test]

@@ -287,6 +287,32 @@ kebab-case.
   transfers are its own; Activity rows as for `local-ax`. They work with "Allow remote control"
   off and without Tailscale or the relay: localhost is not remote control. No `connect`,
   connection requests, `frames`, `peer/offer` or `ax/*` here (404).
+- **`admitted-by-request`** (realtimex-ai-app#3791): `POST /v1/host/connection-requests/decide
+  { requestRef, decision: "allow-control" | "allow-view" }` answers `{ status: "allowed", client:
+  { id, clientId } }`, the entry the allow admitted (its `clientId` is a fresh one when the
+  request's own client ID belongs to an entry whose key still works); deny still answers `{ status:
+  "denied" }`. That entry keeps `admittedByRequest: "<requestRef>"` in `GET /v1/host/clients`,
+  across restarts; entries admitted any other way (password, client key, account) have none. A
+  request being allowed stays in `GET /v1/host/connection-requests` (as `pending`) until its
+  entry is saved; from then on it is allowed for good (never pending again; deny, withdraw and
+  expiry don't apply), even when its outcome can't be saved yet: that is retried at each access
+  and at the next start. A failed admission leaves no entry. Allowing the same request again is
+  the same entry, never a second; an entry naming a request that ended denied, withdrawn or
+  expired is revoked. Every change to the clients is saved before it shows: when saving fails,
+  nothing changes and the call answers an error (5xx), Revoke included. A revocation of a
+  request's entries that couldn't be saved is tried again at every access and at the next start;
+  until then Deny answers 500 `revoke-pending`.
+- **`request-outcome`** (realtimex-ai-app#3791): `GET /v1/host/connection-requests/<requestRef>` →
+  `{ ref, status, createdAt?, settledAt?, client?, clients, reason? }`. The entries are the truth:
+  when any entry names the request, `status` is `allowed`, `clients` lists every such entry `{ id,
+  clientId, revoked, revokePending }` oldest first and `client` is the latest `{ id, clientId }`.
+  `revoked` is what is saved; `revokePending: true` means it must be revoked but saving that
+  hasn't worked yet (it is still live). Otherwise
+  `clients` is `[]` and `status` is `pending`, `denied` or `expired` (`reason: "withdrawn"` when the
+  requester gave up, `"restart"` when Link stopped while it was open), or `allowed` with the kept
+  `client` when that entry has since been removed. Kept on disk for 24 h after it settles; a request
+  open when Link stopped is settled at the next start (allowed when its entry was saved). 404
+  `unknown` for any other ref.
 - `PUT /v1/origin`, `/v1/shared`, `/v1/artifacts`, `/v1/webhooks` and `POST /v1/inbox/ack` name the
   adopted exposure; any other is 409 `exposure-mismatch`.
 - **Public request bodies** (413 beyond): `a` and `e` 1 MiB, `h` 15 MiB, `m` 50 MiB, `p` 10 MiB.

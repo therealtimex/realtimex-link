@@ -1,20 +1,28 @@
 //! Pending connection requests (ADR-2611 §1.4): a new computer
-//! without the password asks, the person at this computer allows or denies. In memory only: a
-//! restart drops them and the controller sees "expired". Each request has two ids: `id`, the
-//! poll capability returned only to the requester, and `ref`, which this computer's UI uses.
+//! without the password asks, the person at this computer allows or denies. The requests live in
+//! memory: a restart drops them and the controller sees "expired". Each request has two ids:
+//! `id`, the poll capability returned only to the requester, and `ref`, which this computer's UI
+//! uses.
+//!
+//! Each request's outcome (pending, allowed with the client entry it made, denied, expired) is
+//! also kept on disk by `ref` for a day after it settles (realtimex-ai-app#3791), so RealTimeX can
+//! ask GET /v1/host/connection-requests/{ref} after a lost answer or a restart instead of reading
+//! "gone from the list" as an answer. A request is written there before it leaves the list.
 //!
 //! The client ID a request names is self-reported, so it doesn't make a request anyone's: an open
 //! request is handed back only to the same address with the same account verdict, and anyone else
 //! naming that client gets a 409.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
 
 use crate::error::ApiError;
+use crate::store::Store;
 use crate::util::{base64url, iso, now_ms, random_bytes, same_bytes};
 
 pub const REQUEST_TTL_MS: i64 = 60 * 1000;
@@ -28,6 +36,12 @@ const PER_SOURCE_WINDOW_MS: i64 = 10 * 60 * 1000;
 pub const TOTAL_LIMIT: usize = 10;
 const TOTAL_WINDOW_MS: i64 = 60 * 60 * 1000;
 pub const MAX_PENDING_OTHER: usize = 3;
+/// Where request outcomes are kept (realtimex-ai-app#3791), by `ref`.
+pub const OUTCOMES_KEY: &str = "connectionRequestOutcomes";
+/// A settled request's outcome is kept this long.
+pub const OUTCOME_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// At most this many outcomes are kept; the oldest settled go first.
+const MAX_OUTCOMES: usize = 500;
 
 /// Control and format characters removed, at most 80 characters: names are attacker-chosen.
 pub fn clean_name(value: Option<&Value>) -> String {
@@ -75,6 +89,9 @@ pub struct Request {
     pub grant: Option<Value>,
     pub admit: Option<Value>,
     pub decided_at: Option<i64>,
+    /// Allowed, its entry saved, but its outcome not on disk yet (realtimex-ai-app#3791): kept
+    /// in memory past its minute and saved again at every access until that works.
+    pub outcome_unsaved: bool,
 }
 
 impl Request {
@@ -96,10 +113,70 @@ impl Request {
             "tailnetLogin": self.tailnet_login,
             "createdAt": at(self.created_at),
             "expiresAt": at(self.expires_at),
-            "status": self.status,
+            // Being allowed (`begin_decision`) is still pending to everyone: the request leaves
+            // the list only once its client entry is saved (realtimex-ai-app#3791).
+            "status": if self.status == "deciding" { "pending" } else { self.status.as_str() },
             "grant": self.grant,
             "decidedAt": self.decided_at.map(at),
         })
+    }
+}
+
+/// The client entry an admission made: its own `id` and its `clientId`.
+pub fn admitted_client(admit: Option<&Value>) -> Option<Value> {
+    let client = admit?.get("client")?;
+    let id = client.get("id")?.as_str()?;
+    let client_id = client.get("clientId")?.as_str()?;
+    Some(json!({ "id": id, "clientId": client_id }))
+}
+
+/// A request's outcome as it is kept and answered: `pending`, `allowed` (with `client`),
+/// `denied` or `expired` (`reason: "withdrawn"` when the requester gave up).
+fn outcome_record(request: &Request) -> Value {
+    let status = match request.status.as_str() {
+        "pending" | "deciding" => "pending",
+        "allowed" | "claimed" => "allowed",
+        "denied" => "denied",
+        _ => "expired",
+    };
+    let mut record = json!({
+        "ref": request.reference,
+        "status": status,
+        "createdAt": at(request.created_at),
+    });
+    if request.status == "withdrawn" {
+        record["reason"] = json!("withdrawn");
+    }
+    if status == "allowed" {
+        if let Some(client) = admitted_client(request.admit.as_ref()) {
+            record["client"] = client;
+        }
+    }
+    if let Some(decided) = request.decided_at.filter(|_| status != "pending") {
+        record["settledAt"] = json!(at(decided));
+        record["settledAtMs"] = json!(decided);
+    }
+    record
+}
+
+fn settled_ms(record: &Value) -> Option<i64> {
+    record.get("settledAtMs").and_then(Value::as_i64)
+}
+
+/// Forget outcomes older than a day, then the oldest settled ones past MAX_OUTCOMES.
+fn prune_outcomes(map: &mut Map<String, Value>, now: i64) {
+    map.retain(|_, record| settled_ms(record).is_none_or(|at| now - at < OUTCOME_TTL_MS));
+    while map.len() > MAX_OUTCOMES {
+        let oldest = map
+            .iter()
+            .filter_map(|(reference, record)| Some((settled_ms(record)?, reference.clone())))
+            .min();
+        match oldest {
+            Some((_, reference)) => {
+                map.remove(&reference);
+            }
+            None => break,
+        }
     }
 }
 
@@ -137,6 +214,10 @@ pub struct RequestStore {
     state: Mutex<State>,
     on_create: Hook,
     on_settle: Hook,
+    /// Where outcomes are kept (`keeping_outcomes`); None keeps them in memory only.
+    outcomes: Option<Arc<Store>>,
+    /// Tests: outcome writes fail while this is set.
+    fail_outcome_writes: AtomicBool,
 }
 
 fn request_conflict() -> ApiError {
@@ -163,7 +244,132 @@ impl RequestStore {
             state: Mutex::new(State::default()),
             on_create,
             on_settle,
+            outcomes: None,
+            fail_outcome_writes: AtomicBool::new(false),
         }
+    }
+
+    /// Tests: make every outcome write fail (true) or work again (false).
+    #[cfg(test)]
+    pub(crate) fn fail_outcome_writes_for_test(&self, fail: bool) {
+        self.fail_outcome_writes.store(fail, Ordering::SeqCst);
+    }
+
+    /// Keep outcomes in `store` (realtimex-ai-app#3791). Requests that were open when Link
+    /// stopped are settled now: allowed when a client entry they admitted was saved, else
+    /// expired with the restart.
+    pub fn keeping_outcomes(mut self, store: Arc<Store>) -> Self {
+        if let Some(Value::Object(mut map)) = store.get(OUTCOMES_KEY) {
+            let now = now_ms();
+            let clients = store.get(crate::clients::STORE_KEY);
+            let mut changed = false;
+            for (reference, record) in map.iter_mut() {
+                if record.get("status").and_then(Value::as_str) != Some("pending") {
+                    continue;
+                }
+                let admitted = clients.as_ref().and_then(Value::as_array).and_then(|list| {
+                    list.iter().find(|client| {
+                        client.get("admittedByRequest").and_then(Value::as_str)
+                            == Some(reference.as_str())
+                    })
+                });
+                match admitted.and_then(|client| admitted_client(Some(&json!({ "client": client }))))
+                {
+                    Some(client) => {
+                        record["status"] = json!("allowed");
+                        record["client"] = client;
+                    }
+                    None => {
+                        record["status"] = json!("expired");
+                        record["reason"] = json!("restart");
+                    }
+                }
+                record["settledAt"] = json!(at(now));
+                record["settledAtMs"] = json!(now);
+                changed = true;
+            }
+            let before = map.len();
+            prune_outcomes(&mut map, now);
+            if changed || map.len() != before {
+                let _ = store.set(OUTCOMES_KEY, &Value::Object(map));
+            }
+        }
+        self.outcomes = Some(store);
+        self
+    }
+
+    /// Write this request's outcome to disk (nothing without `keeping_outcomes`).
+    fn save_outcome(&self, request: &Request, now: i64) -> Result<(), ApiError> {
+        let Some(store) = &self.outcomes else {
+            return Ok(());
+        };
+        if self.fail_outcome_writes.load(Ordering::SeqCst) {
+            return Err(ApiError::new(500, "Could not save the request's outcome"));
+        }
+        let mut map = match store.get(OUTCOMES_KEY) {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        map.insert(request.reference.clone(), outcome_record(request));
+        prune_outcomes(&mut map, now);
+        store
+            .set(OUTCOMES_KEY, &Value::Object(map))
+            .map_err(ApiError::from)
+    }
+
+    /// Kept requests that ended denied or expired (withdrawn included): they admitted nobody.
+    pub fn ended_without_admission(&self) -> Vec<String> {
+        let Some(Value::Object(map)) = self.outcomes.as_ref().and_then(|store| store.get(OUTCOMES_KEY))
+        else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter(|(_, record)| {
+                matches!(record.get("status").and_then(Value::as_str), Some("denied" | "expired"))
+            })
+            .map(|(reference, _)| reference.clone())
+            .collect()
+    }
+
+    /// A settled outcome kept on disk, within its day.
+    fn saved_outcome(&self, reference: &str, now: i64) -> Option<Value> {
+        let saved = self.outcomes.as_ref()?.get(OUTCOMES_KEY)?;
+        let record = saved.get(reference)?;
+        // Pending on disk but not in memory: left by a restart, settled by the next start.
+        let at = settled_ms(record)?;
+        (now - at < OUTCOME_TTL_MS).then(|| record.clone())
+    }
+
+    /// GET /v1/host/connection-requests/{ref}: the request's outcome, kept a day after it
+    /// settled; None for an unknown or forgotten ref.
+    pub fn outcome(&self, reference: &str) -> Option<Value> {
+        if reference.is_empty() {
+            return None;
+        }
+        let now = now_ms();
+        let (answer, expired) = {
+            let mut state = self.lock();
+            let expired = self.sweep(&mut state, now);
+            let in_memory = state
+                .requests
+                .values()
+                .find(|r| r.reference == reference)
+                .cloned();
+            let answer = match in_memory {
+                Some(request) if request.open() => Some(outcome_record(&request)),
+                other => self
+                    .saved_outcome(reference, now)
+                    .or_else(|| other.map(|request| outcome_record(&request))),
+            };
+            (answer, expired)
+        };
+        self.settled(expired);
+        answer.map(|mut answer| {
+            if let Some(fields) = answer.as_object_mut() {
+                fields.remove("settledAtMs");
+            }
+            answer
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -171,18 +377,24 @@ impl RequestStore {
     }
 
     /// Expire what is due and forget what was settled long ago; returns the newly expired.
-    fn sweep(state: &mut State, now: i64) -> Vec<Request> {
+    fn sweep(&self, state: &mut State, now: i64) -> Vec<Request> {
         let mut expired = Vec::new();
         for request in state.requests.values_mut() {
             if request.status == "pending" && now >= request.expires_at {
                 request.status = "expired".into();
                 request.decided_at = Some(now);
+                let _ = self.save_outcome(request, now);
                 expired.push(request.clone());
+            }
+            // An admission whose outcome didn't save: try again now.
+            if request.outcome_unsaved && self.save_outcome(request, now).is_ok() {
+                request.outcome_unsaved = false;
             }
         }
         state.requests.retain(|_, r| {
-            r.decided_at
-                .is_none_or(|decided| now - decided < SETTLED_TTL_MS)
+            r.outcome_unsaved
+                || r.decided_at
+                    .is_none_or(|decided| now - decided < SETTLED_TTL_MS)
         });
         for request in &expired {
             if let Some(waker) = state.wakers.remove(&request.id) {
@@ -209,7 +421,7 @@ impl RequestStore {
         let now = now_ms();
         let (result, expired) = {
             let mut state = self.lock();
-            let expired = Self::sweep(&mut state, now);
+            let expired = self.sweep(&mut state, now);
             let existing = state
                 .requests
                 .values()
@@ -248,7 +460,10 @@ impl RequestStore {
                             grant: None,
                             admit: None,
                             decided_at: None,
+                            outcome_unsaved: false,
                         };
+                        // On disk too, so a restart settles it (`keeping_outcomes`).
+                        let _ = self.save_outcome(&request, now);
                         state.requests.insert(request.id.clone(), request.clone());
                         (Ok((request, true)), expired)
                     }
@@ -306,15 +521,16 @@ impl RequestStore {
         Ok(())
     }
 
-    /// Open requests, for this computer's own UI.
+    /// Open requests, for this computer's own UI. One being allowed stays listed (as pending)
+    /// until its client entry and outcome are saved (realtimex-ai-app#3791).
     pub fn pending(&self) -> Vec<Value> {
         let (list, expired) = {
             let mut state = self.lock();
-            let expired = Self::sweep(&mut state, now_ms());
+            let expired = self.sweep(&mut state, now_ms());
             let mut list: Vec<&Request> = state
                 .requests
                 .values()
-                .filter(|r| r.status == "pending")
+                .filter(|r| r.open())
                 .collect();
             list.sort_by_key(|r| r.created_at);
             (list.into_iter().map(Request::visible).collect(), expired)
@@ -338,7 +554,7 @@ impl RequestStore {
     pub fn begin_decision(&self, reference: &str) -> Option<Request> {
         let (found, expired) = {
             let mut state = self.lock();
-            let expired = Self::sweep(&mut state, now_ms());
+            let expired = self.sweep(&mut state, now_ms());
             let found = state
                 .requests
                 .values_mut()
@@ -370,7 +586,7 @@ impl RequestStore {
     pub async fn poll(&self, id: &str, wait_ms: u64) -> Option<Poll> {
         let wait = {
             let mut state = self.lock();
-            Self::sweep(&mut state, now_ms());
+            self.sweep(&mut state, now_ms());
             let request = state.requests.get(id)?;
             if request.status == "pending" && wait_ms > 0 {
                 let until_expiry = (request.expires_at - now_ms()).max(0) as u64;
@@ -389,7 +605,7 @@ impl RequestStore {
         }
         let (answer, expired) = {
             let mut state = self.lock();
-            let expired = Self::sweep(&mut state, now_ms());
+            let expired = self.sweep(&mut state, now_ms());
             let request = state.requests.get_mut(id);
             let answer = request.map(|request| match request.status.as_str() {
                 "claimed" => Poll::Claimed,
@@ -413,7 +629,9 @@ impl RequestStore {
         answer
     }
 
-    /// Settle the first request `matches` accepts, when its status is one of `from`.
+    /// Settle the first request `matches` accepts, when its status is one of `from`. The outcome
+    /// is written to disk before the request changes (realtimex-ai-app#3791): with `strict`, a
+    /// failed write leaves it as it was and is the answer; otherwise it settles anyway.
     fn settle(
         &self,
         matches: impl Fn(&Request) -> bool,
@@ -421,50 +639,79 @@ impl RequestStore {
         status: &str,
         grant: Option<Value>,
         admit: Option<Value>,
-    ) -> bool {
-        let settled = {
+        strict: bool,
+    ) -> Result<bool, ApiError> {
+        let (settled, swept) = {
             let mut state = self.lock();
             let now = now_ms();
-            Self::sweep(&mut state, now);
-            let Some(request) = state.requests.values_mut().find(|r| matches(r)) else {
-                return false;
+            let swept = self.sweep(&mut state, now);
+            let found = state
+                .requests
+                .values_mut()
+                .find(|r| matches(r) && from.contains(&r.status.as_str()));
+            let settled = match found {
+                None => Ok(None),
+                Some(request) => {
+                    let mut next = request.clone();
+                    next.status = status.into();
+                    next.decided_at = Some(now);
+                    next.grant = grant;
+                    next.admit = admit;
+                    match self.save_outcome(&next, now) {
+                        Err(error) if strict => Err(error),
+                        saved => {
+                            // An allow's entry is saved already: it stays allowed, and the
+                            // outcome is saved again at the next access (`sweep`).
+                            next.outcome_unsaved = saved.is_err();
+                            *request = next;
+                            Ok(Some(request.clone()))
+                        }
+                    }
+                }
             };
-            if !from.contains(&request.status.as_str()) {
-                return false;
+            if let Ok(Some(settled)) = &settled {
+                if let Some(waker) = state.wakers.remove(&settled.id) {
+                    waker.notify_waiters();
+                }
             }
-            request.status = status.into();
-            request.decided_at = Some(now);
-            request.grant = grant;
-            request.admit = admit;
-            let settled = request.clone();
-            if let Some(waker) = state.wakers.remove(&settled.id) {
-                waker.notify_waiters();
-            }
-            settled
+            (settled, swept)
         };
-        (self.on_settle)(&settled);
-        true
+        self.settled(swept);
+        match settled? {
+            None => Ok(false),
+            Some(settled) => {
+                (self.on_settle)(&settled);
+                Ok(true)
+            }
+        }
     }
 
     /// The requester gave up (or connected with the password). Idempotent.
     pub fn withdraw(&self, id: &str) -> Option<String> {
-        self.settle(|r| r.id == id, &["pending"], "withdrawn", None, None);
+        let _ = self.settle(|r| r.id == id, &["pending"], "withdrawn", None, None, false);
         let state = self.lock();
         state.requests.get(id).map(|r| r.status.clone())
     }
 
     /// Any open request of this client is withdrawn (it got in some other way).
     pub fn withdraw_client(&self, client_id: &str) {
-        while self.settle(
-            |r| r.client_id == client_id && r.status == "pending",
-            &["pending"],
-            "withdrawn",
-            None,
-            None,
-        ) {}
+        while self
+            .settle(
+                |r| r.client_id == client_id && r.status == "pending",
+                &["pending"],
+                "withdrawn",
+                None,
+                None,
+                false,
+            )
+            .unwrap_or(false)
+        {}
     }
 
-    /// Only a request `begin_decision` marked: the admission in `admit` was made for it.
+    /// Only a request `begin_decision` marked: the admission in `admit` was made for it, and its
+    /// client entry is saved, so it is allowed from now on whatever happens: it never goes back
+    /// to pending, and deny, withdraw and expiry no longer apply. Its outcome (with that entry's
+    /// `id` and `clientId`) is saved now, or again at each access until that works.
     pub fn allow(&self, reference: &str, grant: Value, admit: Value) -> bool {
         self.settle(
             |r| r.reference == reference,
@@ -472,16 +719,19 @@ impl RequestStore {
             "allowed",
             Some(grant),
             Some(admit),
+            false,
         )
+        .unwrap_or(false)
     }
 
-    pub fn deny(&self, reference: &str) -> bool {
-        self.settle(|r| r.reference == reference, &["pending"], "denied", None, None)
+    pub fn deny(&self, reference: &str) -> Result<bool, ApiError> {
+        self.settle(|r| r.reference == reference, &["pending"], "denied", None, None, true)
     }
 
     /// The client couldn't be admitted after all (revoked meanwhile): the requester is denied.
     pub fn deny_decided(&self, reference: &str) -> bool {
-        self.settle(|r| r.reference == reference, &["deciding"], "denied", None, None)
+        self.settle(|r| r.reference == reference, &["deciding"], "denied", None, None, false)
+            .unwrap_or(false)
     }
 }
 
@@ -548,7 +798,7 @@ mod tests {
             json!({ "view": true }),
             json!({ "token": "t" })
         ));
-        assert!(!store.deny(&request.reference));
+        assert!(!store.deny(&request.reference).unwrap());
         assert!(
             matches!(store.poll(&request.id, 0).await, Some(Poll::Allowed(admit)) if admit["token"] == "t")
         );
@@ -569,7 +819,7 @@ mod tests {
             tokio::spawn(async move { store.poll(&id, 20_000).await })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
-        store.deny(&request.reference);
+        store.deny(&request.reference).unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(2), poller)
             .await
             .unwrap()
@@ -663,7 +913,125 @@ mod tests {
         assert!(store.begin_decision(&request.reference).is_none());
         assert!(store.allow(&request.reference, json!({}), json!({ "token": "t" })));
         assert!(!store.allow(&request.reference, json!({}), json!({ "token": "u" })));
-        assert!(!store.deny(&request.reference));
+        assert!(!store.deny(&request.reference).unwrap());
+    }
+
+    fn kept(dir: &std::path::Path) -> (Arc<Store>, RequestStore) {
+        let saved = Arc::new(Store::open(dir).unwrap());
+        (saved.clone(), store().keeping_outcomes(saved))
+    }
+
+    /// realtimex-ai-app#3791: while a request is being allowed it stays listed (as pending) and
+    /// its outcome is pending; it leaves the list only with its outcome saved, which a store
+    /// opened afterwards (a restart) reads back with the entry.
+    #[test]
+    fn an_allowed_request_leaves_the_list_only_with_its_outcome_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (saved, store) = kept(dir.path());
+        let (request, _) = ask(&store, "c1", "100.64.0.2").unwrap();
+        assert_eq!(store.outcome(&request.reference).unwrap()["status"], "pending");
+        store.begin_decision(&request.reference).unwrap();
+        let listed = store.pending();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["status"], "pending");
+        assert_eq!(store.outcome(&request.reference).unwrap()["status"], "pending");
+        // Still pending on disk: the entry isn't admitted yet.
+        assert_eq!(
+            saved.get(OUTCOMES_KEY).unwrap()[&request.reference]["status"],
+            "pending"
+        );
+        let admit = json!({ "token": "t", "client": { "id": "e1", "clientId": "c1", "name": "Laptop" } });
+        assert!(store.allow(&request.reference, json!({ "view": true }), admit));
+        // Off the list, and the outcome on disk names the entry.
+        assert!(store.pending().is_empty());
+        let on_disk = saved.get(OUTCOMES_KEY).unwrap()[&request.reference].clone();
+        assert_eq!(on_disk["status"], "allowed");
+        assert_eq!(on_disk["client"], json!({ "id": "e1", "clientId": "c1" }));
+        let (_, restarted) = kept(dir.path());
+        let outcome = restarted.outcome(&request.reference).unwrap();
+        assert_eq!(outcome["status"], "allowed");
+        assert_eq!(outcome["client"], json!({ "id": "e1", "clientId": "c1" }));
+        assert!(outcome["settledAt"].is_string());
+        assert!(outcome.get("settledAtMs").is_none());
+    }
+
+    /// realtimex-ai-app#3791: every state of GET /v1/host/connection-requests/{ref}, before and
+    /// after a restart: pending, allowed, denied, expired (withdrawn too), unknown.
+    #[test]
+    fn outcomes_for_every_state_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, store) = kept(dir.path());
+        let (allowed, _) = ask(&store, "c1", "100.64.0.1").unwrap();
+        let (denied, _) = ask(&store, "c2", "100.64.0.2").unwrap();
+        let (withdrawn, _) = ask(&store, "c3", "100.64.0.3").unwrap();
+        store.begin_decision(&allowed.reference).unwrap();
+        assert!(store.allow(
+            &allowed.reference,
+            json!({ "view": true }),
+            json!({ "client": { "id": "e1", "clientId": "c1" } }),
+        ));
+        store.deny(&denied.reference).unwrap();
+        store.withdraw(&withdrawn.id);
+        let check = |store: &RequestStore| {
+            assert_eq!(store.outcome(&allowed.reference).unwrap()["status"], "allowed");
+            let denied = store.outcome(&denied.reference).unwrap();
+            assert_eq!(denied["status"], "denied");
+            assert!(denied.get("client").is_none());
+            let withdrawn = store.outcome(&withdrawn.reference).unwrap();
+            assert_eq!(withdrawn["status"], "expired");
+            assert_eq!(withdrawn["reason"], "withdrawn");
+            assert!(store.outcome("unknown-ref").is_none());
+            assert!(store.outcome("").is_none());
+            // The poll capability is not a ref.
+            assert!(store.outcome(&allowed.id).is_none());
+        };
+        check(&store);
+        let (_, restarted) = kept(dir.path());
+        check(&restarted);
+    }
+
+    /// realtimex-ai-app#3791: requests open when Link stopped are settled by the next start:
+    /// allowed when an entry they admitted was saved (Link stopped between the two writes),
+    /// else expired with the restart.
+    #[test]
+    fn a_restart_settles_requests_that_were_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (saved, store) = kept(dir.path());
+        let (admitted, _) = ask(&store, "c1", "100.64.0.1").unwrap();
+        let (open, _) = ask(&store, "c2", "100.64.0.2").unwrap();
+        store.begin_decision(&admitted.reference).unwrap();
+        // The entry was saved; Link stopped before the outcome was.
+        saved
+            .set(
+                crate::clients::STORE_KEY,
+                &json!([{ "id": "e1", "clientId": "c1", "admittedByRequest": admitted.reference }]),
+            )
+            .unwrap();
+        let (_, restarted) = kept(dir.path());
+        let allowed = restarted.outcome(&admitted.reference).unwrap();
+        assert_eq!(allowed["status"], "allowed");
+        assert_eq!(allowed["client"], json!({ "id": "e1", "clientId": "c1" }));
+        let expired = restarted.outcome(&open.reference).unwrap();
+        assert_eq!(expired["status"], "expired");
+        assert_eq!(expired["reason"], "restart");
+        assert!(restarted.pending().is_empty());
+    }
+
+    /// Outcomes are kept a day after they settle, then forgotten (404 unknown).
+    #[test]
+    fn outcomes_are_forgotten_after_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let (saved, store) = kept(dir.path());
+        let (request, _) = ask(&store, "c1", "100.64.0.1").unwrap();
+        store.deny(&request.reference).unwrap();
+        let mut outcomes = saved.get(OUTCOMES_KEY).unwrap();
+        let old = now_ms() - OUTCOME_TTL_MS - 1;
+        outcomes[&request.reference]["settledAtMs"] = json!(old);
+        saved.set(OUTCOMES_KEY, &outcomes).unwrap();
+        // The next start forgets it, on disk too.
+        let (_, restarted) = kept(dir.path());
+        assert!(restarted.outcome(&request.reference).is_none());
+        assert!(saved.get(OUTCOMES_KEY).unwrap().get(&request.reference).is_none());
     }
 
     #[test]
