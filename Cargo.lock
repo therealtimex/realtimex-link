@@ -3919,6 +3919,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "objc2-vision",
  "serde",
+ "serde_json",
  "windows",
  "x11rb 0.14.0",
 ]

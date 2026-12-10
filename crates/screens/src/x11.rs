@@ -20,6 +20,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
+use crate::exclusion::{self, encode_admitted, CaptureOptions, ExclusionSupport};
 use crate::{DisplayInfo, DisplayNotFound, Shot};
 
 struct X {
@@ -214,6 +215,17 @@ pub fn shot(
 
 /// Screenshot one window, at most `max_width` pixels wide.
 pub fn capture_window(id: u32, max_width: u32) -> Result<Shot> {
+    capture_window_with_options(id, max_width, &CaptureOptions::default())
+}
+
+/// [`capture_window`] with `options` (realtimex-ai-app#3638): X11 can't keep a window out of a
+/// picture, so any window to exclude fails it as unsupported-platform before anything is read.
+pub fn capture_window_with_options(
+    id: u32,
+    max_width: u32,
+    options: &CaptureOptions,
+) -> Result<Shot> {
+    exclusion::unsupported(options)?;
     let x = X::connect()?;
     let attrs = x
         .conn
@@ -227,7 +239,9 @@ pub fn capture_window(id: u32, max_width: u32) -> Result<Shot> {
     let (w, h) = (geo.width, geo.height);
     let title = window_title(&x, id);
     let data = x.image(id, 0, 0, w, h)?;
-    shot(&data, w as usize, h as usize, max_width, title)
+    encode_admitted(options, data, |data| {
+        shot(&data, w as usize, h as usize, max_width, title)
+    })
 }
 
 /// `_NET_WM_NAME` (UTF-8), else `WM_NAME`.
@@ -250,10 +264,33 @@ pub fn capture_display(max_width: u32) -> Result<Shot> {
 /// Screenshot `display` (a RandR monitor name from [`displays`]; None: the primary monitor, else
 /// the whole screen). A monitor that isn't there is [`DisplayNotFound`], never another one.
 pub fn capture_display_on(display: Option<&str>, max_width: u32) -> Result<Shot> {
+    capture_display_on_with_options(display, max_width, &CaptureOptions::default())
+}
+
+/// [`capture_display_on`] with `options` (realtimex-ai-app#3638): any window to exclude fails it
+/// as unsupported-platform before anything is read.
+pub fn capture_display_on_with_options(
+    display: Option<&str>,
+    max_width: u32,
+    options: &CaptureOptions,
+) -> Result<Shot> {
+    exclusion::unsupported(options)?;
     let x = X::connect()?;
     let (rx, ry, rw, rh) = monitor_area(&x, display)?;
     let data = x.image(x.root, rx, ry, rw, rh)?;
-    shot(&data, rw as usize, rh as usize, max_width, "display".into())
+    encode_admitted(options, data, |data| {
+        shot(&data, rw as usize, rh as usize, max_width, "display".into())
+    })
+}
+
+/// No window can be kept out of an X11 picture.
+pub fn exclusion_support() -> ExclusionSupport {
+    exclusion::NO_SUPPORT
+}
+
+/// Only an empty set is valid here.
+pub fn validate_exclusions(options: &CaptureOptions) -> Result<()> {
+    Ok(exclusion::unsupported(options)?)
 }
 
 /// The same picture as [`capture_display`], as a live-view video frame (#2683): read through one
@@ -570,4 +607,50 @@ fn primary_area(x: &X) -> Result<(i16, i16, u16, u16)> {
         }
     }
     Ok((rx, ry, rw, rh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExcludedWindow, ExclusionError};
+
+    /// A set to keep out is refused before any X11 request; an empty one takes the capture as
+    /// it always was, failing (or not) exactly as it does (realtimex-ai-app#3638).
+    #[test]
+    fn x11_refuses_windows_to_exclude_and_keeps_the_capture_without_them() {
+        let options = CaptureOptions::excluding([ExcludedWindow::MacWindow {
+            window_id: 1,
+            pid: 1,
+        }]);
+        let unsupported = Some(ExclusionError::Unavailable {
+            reason: exclusion::UNSUPPORTED_PLATFORM,
+        });
+        let refused = |result: Result<Shot>| result.err().and_then(|e| e.downcast().ok());
+        assert_eq!(
+            refused(capture_display_on_with_options(None, 64, &options)),
+            unsupported
+        );
+        assert_eq!(
+            refused(capture_window_with_options(1, 64, &options)),
+            unsupported
+        );
+        assert_eq!(
+            validate_exclusions(&options)
+                .err()
+                .and_then(|e| e.downcast().ok()),
+            unsupported
+        );
+        assert!(validate_exclusions(&CaptureOptions::default()).is_ok());
+        assert_eq!(exclusion_support(), exclusion::NO_SUPPORT);
+
+        // The same capture: without an X display (CI) both fail to connect, with one both find
+        // no such monitor.
+        let empty = CaptureOptions::default().with_admission(|| true);
+        let with = capture_display_on_with_options(Some("no-such-monitor"), 64, &empty);
+        let without = capture_display_on(Some("no-such-monitor"), 64);
+        assert_eq!(
+            with.err().map(|e| format!("{e:#}")),
+            without.err().map(|e| format!("{e:#}"))
+        );
+    }
 }
