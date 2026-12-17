@@ -4,6 +4,9 @@
 //! stream doesn't work. Only then are they used; ScreenCaptureKit stays the normal path.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use rtx_screens::image::{encode_jpeg_bgra, thumbnail_bgra, Bgra};
@@ -136,7 +139,84 @@ pub fn screenshot(display: Option<&str>, max_width: u32) -> Result<super::super:
 pub fn frame(display: Option<&str>, max_width: u32) -> Result<super::super::Frame> {
     let id = display_id(display)?;
     match rtx_screens::macos_locked_stream::frame(id) {
-        Ok(frame) => Ok(frame.fitted(max_width)),
-        Err(_) => display_bgra(id, |image| Ok(super::super::Frame::scaled(image, max_width))),
+        Ok(frame) => {
+            let mut streamed = streamed();
+            streamed.retain(|s| s.display.as_deref() != display);
+            streamed.push(Streamed { display: display.map(str::to_string), id, checked: Instant::now() });
+            super::frame_came_from(super::super::FrameFrom::LockStream);
+            Ok(frame.fitted(max_width))
+        }
+        Err(_) => {
+            super::frame_came_from(super::super::FrameFrom::LockImage);
+            display_bgra(id, |image| Ok(super::super::Frame::scaled(image, max_width)))
+        }
+    }
+}
+
+/// A display whose lock screen a stream shows, and when it was last checked that the session is
+/// locked and the display attached.
+struct Streamed {
+    display: Option<String>,
+    id: u32,
+    checked: Instant,
+}
+
+static STREAMED: Mutex<Vec<Streamed>> = Mutex::new(Vec::new());
+/// A check is running.
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// A check this old is made again, meanwhile the stream goes on.
+const CHECK_AGAIN: Duration = Duration::from_secs(1);
+/// A check older than this says nothing: the picture waits for a new one.
+const CHECK_LASTS: Duration = Duration::from_secs(10);
+
+fn streamed() -> std::sync::MutexGuard<'static, Vec<Streamed>> {
+    STREAMED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The next picture of a lock screen already streamed, without asking WindowServer anything
+/// (realtimex-link#18): whether the session is locked and which displays there are took 0.2 to
+/// 1.2 s each, before every picture. They are asked on a thread of their own instead; a session
+/// that was unlocked meanwhile shows through the same stream until the answer comes. None: ask
+/// the usual way.
+pub fn streamed_frame(display: Option<&str>, max_width: u32) -> Option<super::super::Frame> {
+    let (id, age) = streamed()
+        .iter()
+        .find(|s| s.display.as_deref() == display)
+        .map(|s| (s.id, s.checked.elapsed()))?;
+    if age >= CHECK_LASTS {
+        return None;
+    }
+    if age >= CHECK_AGAIN && !CHECKING.swap(true, Ordering::SeqCst) {
+        let display = display.map(str::to_string);
+        std::thread::spawn(move || {
+            check_again(display);
+            CHECKING.store(false, Ordering::SeqCst);
+        });
+    }
+    match rtx_screens::macos_locked_stream::frame(id) {
+        Ok(frame) => {
+            super::frame_came_from(super::super::FrameFrom::LockStream);
+            Some(frame.fitted(max_width))
+        }
+        Err(_) => {
+            streamed().retain(|s| s.id != id);
+            None
+        }
+    }
+}
+
+fn check_again(display: Option<String>) {
+    let asked = Instant::now();
+    let locked = screen_locked();
+    let id = display_id(display.as_deref()).ok();
+    let mut streamed = streamed();
+    if !locked {
+        streamed.clear();
+        return;
+    }
+    streamed.retain(|s| s.display != display || Some(s.id) == id);
+    if let Some(found) = streamed.iter_mut().find(|s| s.display == display) {
+        found.checked = asked;
     }
 }

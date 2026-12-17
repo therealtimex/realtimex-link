@@ -47,11 +47,26 @@ pub fn capture_display_on(display: Option<&str>, max_width: u32) -> Result<super
 
 /// A live-view frame, the same way.
 pub fn capture_display_frame_on(display: Option<&str>, max_width: u32) -> Result<super::Frame> {
+    if let Some(frame) = locked::streamed_frame(display, max_width) {
+        return Ok(frame);
+    }
     if locked::screen_locked() {
         locked::frame(display, max_width)
     } else {
+        frame_came_from(super::FrameFrom::Screen);
         rtx_screens::capture_display_frame_on(display, max_width)
     }
+}
+
+static FRAME_FROM: std::sync::Mutex<super::FrameFrom> = std::sync::Mutex::new(super::FrameFrom::Screen);
+
+fn frame_came_from(from: super::FrameFrom) {
+    *FRAME_FROM.lock().unwrap_or_else(|p| p.into_inner()) = from;
+}
+
+/// Where the latest live-view frame came from.
+pub fn frame_from() -> super::FrameFrom {
+    *FRAME_FROM.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The displays (CoreGraphics only: also at the lock screen and the login window), each with

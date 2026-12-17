@@ -145,6 +145,23 @@ pub const PLATFORM: &str = std::env::consts::OS;
 /// Whether this build implements Remote Control input (`rtx-control --check`).
 pub const INPUT_AVAILABLE: bool = cfg!(any(target_os = "macos", windows, target_os = "linux"));
 
+/// Where a live-view frame came from: what it costs the computer differs (realtimex-link#18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum FrameFrom {
+    /// The screen as usual.
+    Screen,
+    /// A locked Mac's lock screen: macOS pushes its pictures.
+    LockStream,
+    /// A locked Mac's lock screen, taken by a busy WindowServer.
+    LockImage,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn frame_from() -> FrameFrom {
+    FrameFrom::Screen
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 /// One capture state where nothing depends on it (realtimex-link#12).
@@ -155,7 +172,7 @@ pub fn capture_state() -> u64 {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    capture_bounded, capture_state, control_permissions, displays_again, focus_window,
+    capture_bounded, capture_state, control_permissions, displays_again, focus_window, frame_from,
     list_windows, permission_owner, request_control_permission, screen_locked, screenshot_needs_input, Input,
 };
 

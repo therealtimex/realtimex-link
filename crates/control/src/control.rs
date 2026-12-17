@@ -195,11 +195,16 @@ struct TakenFrame {
     reply: Sender<peer::SessionIn>,
 }
 
-/// The pause after a frame of a locked screen that took `took` (realtimex-link#18): those come
-/// from CGDisplayCreateImage, which keeps WindowServer busy, and typed keys go through
-/// WindowServer too. At most half its time goes to the picture.
-fn locked_pause(took: Duration) -> Duration {
-    took.clamp(Duration::from_millis(100), Duration::from_secs(1))
+/// The pause after a frame that took `took` (realtimex-link#18). CGDisplayCreateImage keeps a
+/// locked Mac's WindowServer busy, and typed keys go through WindowServer too: at most half its
+/// time goes to the picture. The lock screen's stream has at most 10 new pictures a second.
+fn frame_pause(from: platform::FrameFrom, took: Duration) -> Duration {
+    let tenth = Duration::from_millis(100);
+    match from {
+        platform::FrameFrom::Screen => Duration::ZERO,
+        platform::FrameFrom::LockStream => tenth.saturating_sub(took),
+        platform::FrameFrom::LockImage => took.clamp(tenth, Duration::from_secs(1)),
+    }
 }
 
 /// Take live-view frames on their own thread, one at a time, so a slow one (a locked Mac's takes
@@ -215,9 +220,7 @@ fn frame_thread(to_main: Sender<Msg>) -> Sender<WantedFrame> {
             if to_main.send(Msg::Frame(TakenFrame { session, frame, reply })).is_err() {
                 return;
             }
-            if platform::screen_locked() {
-                std::thread::sleep(locked_pause(took));
-            }
+            std::thread::sleep(frame_pause(platform::frame_from(), took));
         }
     });
     wanted
@@ -1422,9 +1425,14 @@ mod tests {
     #[test]
     fn a_locked_screens_frames_leave_time_for_input() {
         let ms = Duration::from_millis;
-        assert_eq!(locked_pause(ms(20)), ms(100));
-        assert_eq!(locked_pause(ms(600)), ms(600));
-        assert_eq!(locked_pause(ms(9000)), ms(1000));
+        use platform::FrameFrom::{LockImage, LockStream, Screen};
+        assert_eq!(frame_pause(LockImage, ms(20)), ms(100));
+        assert_eq!(frame_pause(LockImage, ms(600)), ms(600));
+        assert_eq!(frame_pause(LockImage, ms(9000)), ms(1000));
+        // Pushed pictures cost WindowServer nothing more: only their own rate.
+        assert_eq!(frame_pause(LockStream, ms(20)), ms(80));
+        assert_eq!(frame_pause(LockStream, ms(600)), ms(0));
+        assert_eq!(frame_pause(Screen, ms(20)), ms(0));
     }
 
     #[test]
