@@ -1133,6 +1133,24 @@ fn describe_action(
     shown
 }
 
+/// At the login window and the lock screen (`secure`) what is typed is a password: the live
+/// views are told that something was typed, never what (realtimex-link#18).
+fn without_typed(mut shown: serde_json::Map<String, Value>, secure: bool) -> serde_json::Map<String, Value> {
+    if secure {
+        shown.remove("text");
+        // A key press that types a character is typing too; Enter, Tab or ⌘Q may be named.
+        let types = shown
+            .get("keys")
+            .and_then(Value::as_str)
+            .is_some_and(|keys| keys.rsplit('+').next().unwrap_or_default().chars().count() <= 1);
+        if types {
+            shown.remove("keys");
+            shown.insert("type".into(), json!("type"));
+        }
+    }
+    shown
+}
+
 /// Run `actions` for `client` on `display` (None: the primary): the latest one is shown on every
 /// live view, marked with `shown_on` (the display it landed on, when known).
 async fn perform_actions(
@@ -1144,6 +1162,8 @@ async fn perform_actions(
     display: Option<&str>,
     shown_on: Option<&str>,
 ) -> ApiResult<Value> {
+    // Before they run: an Enter among them may unlock the screen (realtimex-link#18).
+    let secure = crate::helper::input_via_job("key");
     let performed = run_actions(&shared.backend, actions, live_view, display).await?;
     // A person's pointer moves and keystrokes are not news for the other live views, nor for
     // the log.
@@ -1165,7 +1185,7 @@ async fn perform_actions(
             .get(&(client.id().to_string(), display.map(str::to_string)))
             .copied();
         *lock(&shared.last_action) = Some((
-            describe_action(action, client, size, shown_on),
+            without_typed(describe_action(action, client, size, shown_on), secure),
             client.id().to_string(),
         ));
         announce_action(shared);
@@ -3013,6 +3033,19 @@ mod tests {
 
     fn codes(held: &[String]) -> Vec<&str> {
         held.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn nothing_typed_at_the_lock_screen_is_shown() {
+        let shown = |value: Value, secure| Value::Object(without_typed(value.as_object().unwrap().clone(), secure));
+        let typed = json!({ "type": "type", "text": "hunter2" });
+        assert_eq!(shown(typed.clone(), false), typed);
+        assert_eq!(shown(typed, true), json!({ "type": "type" }));
+        for keys in ["a", "shift+a", "shift++"] {
+            assert_eq!(shown(json!({ "type": "key", "keys": keys }), true), json!({ "type": "type" }));
+        }
+        let enter = json!({ "type": "key", "keys": "enter" });
+        assert_eq!(shown(enter.clone(), true), enter);
     }
 
     #[test]

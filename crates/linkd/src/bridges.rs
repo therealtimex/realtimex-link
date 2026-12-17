@@ -220,7 +220,8 @@ pub fn console_session() -> Option<u32> {
 /// Whether an input request goes through the job (I4): loginwindow holds Secure Input in the
 /// session in front. Only the daemon decides this (C4).
 pub fn via_job(op: &str) -> bool {
-    matches!(op, "key" | "keysym" | "move" | "button" | "scroll")
+    // `paste_text` too (realtimex-link#18): rtx-control types it there.
+    matches!(op, "key" | "keysym" | "move" | "button" | "scroll" | "paste_text")
         && console_bridge().is_some_and(|bridge| bridge.status().secure_input)
 }
 

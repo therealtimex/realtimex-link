@@ -10,6 +10,8 @@
 //! dropped without the sender finding out. Letting go (a key up, a button up, a modifier
 //! cleared) always goes through, whatever the rate (Review of !13). Nothing typed is logged (I7).
 //!
+//! An event that asks for it gets an answer with macOS's result (realtimex-link#18).
+//!
 //! [`Poster`] keeps that state and asks a [`Sink`] to post; the IOHID sink is macOS's, a
 //! recording one tests it.
 
@@ -224,6 +226,7 @@ mod hid {
         fn IOServiceMatching(name: *const c_char) -> *mut c_void;
         fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
         fn IOServiceOpen(service: u32, task: u32, kind: u32, connect: *mut u32) -> i32;
+        fn IOServiceClose(connect: u32) -> i32;
         fn IOObjectRelease(object: u32) -> i32;
         fn IOHIDPostEvent(
             connect: u32,
@@ -246,28 +249,66 @@ mod hid {
         static mach_task_self_: u32;
     }
 
-    /// The HID system, as IOHIDPostEvent wants it.
-    fn hid_system() -> Option<u32> {
+    /// The HID system, as IOHIDPostEvent wants it; or why it can't be opened.
+    fn hid_system() -> Result<u32, i32> {
         // SAFETY: IOKit lookups by name; the service is released once opened.
         unsafe {
             let service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching(c"IOHIDSystem".as_ptr()));
             if service == 0 {
-                return None;
+                return Err(NO_DEVICE);
             }
             let mut connect = 0;
             // kIOHIDParamConnectType
             let status = IOServiceOpen(service, mach_task_self_, 1, &mut connect);
             IOObjectRelease(service);
-            (status == 0).then_some(connect)
+            if status == 0 {
+                Ok(connect)
+            } else {
+                Err(status)
+            }
         }
     }
 
-    struct Hid(u32);
+    /// kIOReturnNoDevice.
+    const NO_DEVICE: i32 = 0xe000_02c0_u32 as i32;
+
+    /// The HID system, opened when there is something to post (realtimex-link#18). launchd starts
+    /// this job before its session has the console, and macOS refuses to open it then: opening it
+    /// once at the start left the login window without input until the job was restarted.
+    #[derive(Default)]
+    struct Hid {
+        connect: Option<u32>,
+        /// The first error since the last answer.
+        error: Option<i32>,
+    }
 
     impl Hid {
-        fn send(&self, kind: u32, location: IOGPoint, data: &[u8; 128], flags: u32, options: u32) {
-            // SAFETY: data outlives the call and is larger than NXEventData.
-            unsafe { IOHIDPostEvent(self.0, kind, location, data.as_ptr().cast(), EVENT_DATA_VERSION, flags, options) };
+        fn send(&mut self, kind: u32, location: IOGPoint, data: &[u8; 128], flags: u32, options: u32) {
+            // A connection from before a console change may refuse: once more on a new one.
+            let mut status = 0;
+            for _ in 0..2 {
+                let connect = match self.connect.map_or_else(hid_system, Ok) {
+                    Ok(connect) => *self.connect.insert(connect),
+                    Err(refused) => {
+                        status = refused;
+                        break;
+                    }
+                };
+                // SAFETY: data outlives the call and is larger than NXEventData.
+                status = unsafe { IOHIDPostEvent(connect, kind, location, data.as_ptr().cast(), EVENT_DATA_VERSION, flags, options) };
+                if status == 0 {
+                    return;
+                }
+                self.close();
+            }
+            self.error.get_or_insert(status);
+        }
+
+        fn close(&mut self) {
+            if let Some(connect) = self.connect.take() {
+                // SAFETY: a connection this opened, closed once.
+                unsafe { IOServiceClose(connect) };
+            }
         }
     }
 
@@ -324,11 +365,7 @@ mod hid {
     /// Post what arrives on `channel` until it closes. True when it closed cleanly; false after a
     /// malformed datagram or a burst past the rate (the caller ends the job).
     pub fn serve(channel: OwnedFd) -> bool {
-        let Some(connect) = hid_system() else {
-            // No HID system to post to: rtx-control's sends are dropped by the kernel, nothing waits.
-            return true;
-        };
-        let mut poster = Poster::new(Hid(connect), Instant::now());
+        let mut poster = Poster::new(Hid::default(), Instant::now());
         let mut buffer = [0u8; jobinput::SIZE + 1];
         loop {
             // SAFETY: a SOCK_DGRAM socketpair this process owns; one datagram per call, and a
@@ -347,6 +384,18 @@ mod hid {
             if poster.handle(event, Instant::now()) == Handled::Overflow {
                 eprintln!("job: input past the rate: released everything, ending");
                 return false;
+            }
+            if event == Event::Release {
+                // The bridge sends this when the console changes: the next input opens the HID
+                // system again, for the session that has the console then.
+                poster.sink.close();
+                poster.sink.error = None;
+            }
+            if let Some(sequence) = jobinput::sequence(&buffer[..length]) {
+                let answer = jobinput::reply(sequence, poster.sink.error.take().unwrap_or(0));
+                // SAFETY: one datagram on the same socketpair; never waits (a reader that is gone
+                // must not hold the job).
+                unsafe { libc::send(channel.as_raw_fd(), answer.as_ptr().cast(), answer.len(), libc::MSG_DONTWAIT) };
             }
         }
     }

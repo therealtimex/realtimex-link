@@ -322,6 +322,8 @@ fn on_worker(work: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
 /// each (rtx-screens' gate).
 const CAPTURE_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_RETRY: Duration = Duration::from_secs(2);
+/// How long a capture waits for the one in flight.
+const CAPTURE_TURN: Duration = Duration::from_secs(3);
 
 type CaptureWork = Box<dyn FnOnce() + Send>;
 
@@ -344,16 +346,25 @@ pub fn capture_bounded<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Sen
         }
         .into()
     };
-    if LAST_TIMEOUT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_some_and(|at| at.elapsed() < CAPTURE_RETRY)
-    {
-        return Err(unavailable());
-    }
     let busy = BUSY.get_or_init(|| Arc::new(AtomicBool::new(false))).clone();
-    if busy.swap(true, Ordering::SeqCst) {
-        return Err(unavailable());
+    let asked = Instant::now();
+    loop {
+        if LAST_TIMEOUT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| at.elapsed() < CAPTURE_RETRY)
+        {
+            return Err(unavailable());
+        }
+        if !busy.swap(true, Ordering::SeqCst) {
+            break;
+        }
+        // A live view's frame is being taken (they have their own thread, realtimex-link#18):
+        // a screenshot waits its turn, but not for a stuck one.
+        if asked.elapsed() >= CAPTURE_TURN {
+            return Err(unavailable());
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
     let worker = WORKER.get_or_init(|| {
         let (send, receive) = mpsc::channel::<CaptureWork>();
@@ -859,6 +870,9 @@ impl Input {
     /// written in-process, not by starting pbcopy, and the text that was there comes back later
     /// (`restore_clipboard`). Other content (an image, files) stays replaced, as before.
     pub fn paste_text(&mut self, text: &str, _terminal: bool) -> Result<()> {
+        if self.via_job {
+            return self.type_text(text);
+        }
         self.gap.wait();
         let previous = match self.restore.take() {
             Some((previous, _)) => Some(previous),
@@ -874,6 +888,20 @@ impl Input {
             self.restore = Some((previous, Instant::now() + RESTORE_CLIPBOARD_AFTER));
         }
         sent
+    }
+
+    /// Type `text` through the login-window job, a character at a time (realtimex-link#18): a
+    /// password field there takes no paste, and the login window has no pasteboard.
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        let held = self.flags() as u32;
+        for (code, character, shift) in job::text_keys(text)? {
+            let mut events = job::key_events(code, Some(character), shift, held, true);
+            events.extend(job::key_events(code, Some(character), shift, held, false));
+            job::send(&events)?;
+            // Well inside the job's rate limit: at most two presses a character.
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        Ok(())
     }
 
     /// When the last paste's previous text is due back.

@@ -85,7 +85,11 @@ fn console() -> Console {
         // SAFETY: a plain getter.
         let login_window = libc::getuid() == 0;
         let screen_locked = number(locked).is_some_and(|value| value != 0);
-        let secure_input = (login_window || screen_locked)
+        // The login window's input always goes through the job, its password field focused or not
+        // (realtimex-link#18): this report is up to a second old, and CGEventPost's events are
+        // dropped without an error once the field has the focus.
+        let secure_input = login_window && on_console
+            || screen_locked
             && number(secure).is_some_and(|pid| pid > 0 && os::process_path(pid).as_deref().is_some_and(policy::login_ui));
         CFRelease(on_key);
         CFRelease(secure_key);
