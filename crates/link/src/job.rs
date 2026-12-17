@@ -229,6 +229,8 @@ mod hid {
         fn IOServiceOpen(service: u32, task: u32, kind: u32, connect: *mut u32) -> i32;
         fn IOServiceClose(connect: u32) -> i32;
         fn IOObjectRelease(object: u32) -> i32;
+        fn IORegistryGetRootEntry(port: u32) -> u32;
+        fn IORegistryEntryCreateCFProperty(entry: u32, key: *const c_void, allocator: *const c_void, options: u32) -> *const c_void;
         fn IOHIDPostEvent(
             connect: u32,
             kind: u32,
@@ -238,6 +240,22 @@ mod hid {
             flags: u32,
             options: u32,
         ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(object: *const c_void);
+        fn CFGetTypeID(object: *const c_void) -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(allocator: *const c_void, text: *const c_char, encoding: u32) -> *const c_void;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> bool;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: *const c_void) -> bool;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -272,12 +290,79 @@ mod hid {
 
     /// kIOReturnNoDevice.
     const NO_DEVICE: i32 = 0xe000_02c0_u32 as i32;
+    /// kIOReturnNotPrivileged: the caller isn't the console session's user.
+    const NOT_PRIVILEGED: i32 = 0xe000_02c1_u32 as i32;
+
+    /// The user macOS takes input from at the login window (realtimex-link#18): the console
+    /// session's, as the kernel lists it (`IOConsoleUsers`, what its own check reads). That may
+    /// be root, as this job is, or a system account (_windowserver). None once somebody has signed
+    /// in: root never posts into a person's session.
+    fn login_window_owner() -> Option<u32> {
+        // SAFETY: a plain getter.
+        if unsafe { libc::getuid() } != 0 {
+            return None;
+        }
+        // SAFETY: CF objects made here are released here; what is read from them is borrowed, and
+        // each value's type is checked before it is read.
+        unsafe {
+            let root = IORegistryGetRootEntry(kIOMasterPortDefault);
+            if root == 0 {
+                return None;
+            }
+            let key = |name: &std::ffi::CStr| CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100);
+            let users_key = key(c"IOConsoleUsers");
+            let users = IORegistryEntryCreateCFProperty(root, users_key, std::ptr::null(), 0);
+            IOObjectRelease(root);
+            CFRelease(users_key);
+            if users.is_null() {
+                return None;
+            }
+            let keys = [key(c"kCGSSessionOnConsoleKey"), key(c"kCGSessionLoginDoneKey"), key(c"kCGSSessionUserIDKey")];
+            let mut owner = None;
+            if CFGetTypeID(users) == CFArrayGetTypeID() {
+                for index in 0..CFArrayGetCount(users) {
+                    let user = CFArrayGetValueAtIndex(users, index);
+                    if user.is_null() || CFGetTypeID(user) != CFDictionaryGetTypeID() {
+                        continue;
+                    }
+                    let [on_console, signed_in, uid] = keys.map(|key| number(CFDictionaryGetValue(user, key)));
+                    if on_console.unwrap_or(0) != 0 && signed_in.unwrap_or(0) == 0 {
+                        owner = uid.and_then(|uid| u32::try_from(uid).ok());
+                    }
+                }
+            }
+            for key in keys {
+                CFRelease(key);
+            }
+            CFRelease(users);
+            owner
+        }
+    }
+
+    /// A CFNumber's or CFBoolean's value.
+    unsafe fn number(value: *const c_void) -> Option<i32> {
+        if value.is_null() {
+            return None;
+        }
+        // SAFETY: a live CF object; read as the type it says it is.
+        unsafe {
+            if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                return Some(i32::from(CFBooleanGetValue(value)));
+            }
+            let mut out = 0i32;
+            // kCFNumberSInt32Type
+            (CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, 3, (&mut out as *mut i32).cast()))
+                .then_some(out)
+        }
+    }
 
     /// The HID system, opened when there is something to post (realtimex-link#18). launchd starts
     /// this job before its session has the console, and macOS refuses to open it then: opening it
     /// once at the start left the login window without input until the job was restarted.
     struct Hid {
         connect: Option<u32>,
+        /// Post as this user: macOS refused root (the login window's session has another owner).
+        owner: Option<u32>,
         bounds: Bounds,
         /// The first error since the last answer.
         error: Option<i32>,
@@ -326,13 +411,13 @@ mod hid {
 
     impl Hid {
         fn new() -> Self {
-            Hid { connect: None, bounds: Bounds::new(), error: None }
+            Hid { connect: None, owner: None, bounds: Bounds::new(), error: None }
         }
 
         fn send(&mut self, kind: u32, location: IOGPoint, data: &[u8; 128], flags: u32, options: u32) {
             // A connection from before a console change may refuse: once more on a new one.
             let mut status = 0;
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let connect = match self.connect.map_or_else(hid_system, Ok) {
                     Ok(connect) => *self.connect.insert(connect),
                     Err(refused) => {
@@ -340,10 +425,26 @@ mod hid {
                         break;
                     }
                 };
-                // SAFETY: data outlives the call and is larger than NXEventData.
-                status = unsafe { IOHIDPostEvent(connect, kind, location, data.as_ptr().cast(), EVENT_DATA_VERSION, flags, options) };
+                // SAFETY: data outlives the call and is larger than NXEventData. The effective user
+                // is the session's owner for the post only, then root again (the real one stays
+                // root); nothing else in this process depends on it meanwhile.
+                status = unsafe {
+                    let borrowed = self.owner.is_some_and(|owner| libc::seteuid(owner) == 0);
+                    let status = IOHIDPostEvent(connect, kind, location, data.as_ptr().cast(), EVENT_DATA_VERSION, flags, options);
+                    if borrowed && libc::seteuid(0) != 0 {
+                        // Not root any more: start again rather than go on as someone else.
+                        std::process::exit(1);
+                    }
+                    status
+                };
                 if status == 0 {
                     return;
+                }
+                if status == NOT_PRIVILEGED && self.owner.is_none() {
+                    self.owner = login_window_owner().filter(|&owner| owner != 0);
+                    if self.owner.is_some() {
+                        continue;
+                    }
                 }
                 self.close();
             }
@@ -351,6 +452,7 @@ mod hid {
         }
 
         fn close(&mut self) {
+            self.owner = None;
             if let Some(connect) = self.connect.take() {
                 // SAFETY: a connection this opened, closed once.
                 unsafe { IOServiceClose(connect) };
