@@ -139,6 +139,8 @@ struct Peer {
     last_action: Mutex<Instant>,
     watchdog: AtomicBool,
     running: tokio::sync::RwLock<()>,
+    /// The end of its newest message of actions, which the next one waits for (`Turn`).
+    last_turn: Mutex<Option<oneshot::Receiver<()>>>,
     requests: Mutex<Vec<i64>>,
     moves: Mutex<Vec<i64>>,
     transfer_client: Mutex<Option<(Option<Authenticated>, i64)>>,
@@ -1133,6 +1135,19 @@ fn describe_action(
     shown
 }
 
+/// Where typing may be a password (`hide`, see [`crate::helper::typing_may_be_password`]) the live
+/// views are told that something was typed, never what (realtimex-link#18). Key names are left
+/// out whole: `a+shift` and `space` type a character too.
+fn without_typed(mut shown: serde_json::Map<String, Value>, hide: bool) -> serde_json::Map<String, Value> {
+    if hide {
+        shown.remove("text");
+        if shown.remove("keys").is_some() {
+            shown.insert("type".into(), json!("type"));
+        }
+    }
+    shown
+}
+
 /// Run `actions` for `client` on `display` (None: the primary): the latest one is shown on every
 /// live view, marked with `shown_on` (the display it landed on, when known).
 async fn perform_actions(
@@ -1165,7 +1180,10 @@ async fn perform_actions(
             .get(&(client.id().to_string(), display.map(str::to_string)))
             .copied();
         *lock(&shared.last_action) = Some((
-            describe_action(action, client, size, shown_on),
+            without_typed(
+                describe_action(action, client, size, shown_on),
+                crate::helper::typing_may_be_password(),
+            ),
             client.id().to_string(),
         ));
         announce_action(shared);
@@ -1970,9 +1988,8 @@ fn spawn_event_loop(shared: &Arc<Shared>) -> JoinHandle<()> {
                     let data = event
                         .get("data")
                         .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    tokio::spawn(on_peer_message(shared, session, data));
+                        .unwrap_or("");
+                    receive(&shared, session, data);
                 }
                 // Its display went away (realtimex-link#12): the view falls back at once.
                 // Bound to the display that failed: a view that shows another by the time it is
@@ -2003,24 +2020,90 @@ fn spawn_event_loop(shared: &Arc<Shared>) -> JoinHandle<()> {
     })
 }
 
-async fn on_peer_message(shared: Arc<Shared>, session: u64, data: String) {
+/// A message of actions' place among its view's: they run one after another, in the order they
+/// arrived (realtimex-link#18). Each is handled on a task of its own, and a key's down that was
+/// held up there let its up and the next letters pass it: a typed password came out wrong.
+struct Turn {
+    /// The message before this one ended.
+    before: Option<oneshot::Receiver<()>>,
+    /// Dropped with this turn, however its message ended: the next one's `before` wakes.
+    _done: oneshot::Sender<()>,
+}
+
+impl Turn {
+    /// The place after every message of `peer` so far. Taken as messages arrive.
+    fn take(peer: &Peer) -> Self {
+        let (done, ended) = oneshot::channel();
+        Turn {
+            before: lock(&peer.last_turn).replace(ended),
+            _done: done,
+        }
+    }
+
+    async fn come(&mut self) {
+        if let Some(before) = self.before.take() {
+            let _ = before.await;
+        }
+    }
+}
+
+/// Whether a batch is pointer moves only, and whether it is light: physical keys and moves only,
+/// a person's own Control, not an agent's (#2909).
+fn batch_kind(message: &Value) -> (bool, bool) {
+    fn is_move(action: &Value) -> bool {
+        action.get("type").and_then(Value::as_str) == Some("move")
+    }
+    let list = message.get("actions").and_then(Value::as_array);
+    let all = |test: fn(&Value) -> bool| list.is_some_and(|l| !l.is_empty() && l.iter().all(test));
+    (all(is_move), all(|a| is_move(a) || is_physical_key(a)))
+}
+
+/// `fields` as the answer to a live view's `message`.
+fn answer_peer(shared: &Arc<Shared>, session: u64, message: &Value, fields: Value) {
+    let mut answer = json!({ "id": message.get("id").cloned().unwrap_or(Value::Null) });
+    if let (Some(target), Some(more)) = (answer.as_object_mut(), fields.as_object()) {
+        target.extend(more.clone());
+    }
+    send_to_peer(shared, session, answer);
+}
+
+/// A live view's message, as it arrives: what depends on the order is settled here, the rest on
+/// a task of its own.
+fn receive(shared: &Arc<Shared>, session: u64, data: &str) {
     let Some(peer) = lock(&shared.peers).get(&session).cloned() else {
         return;
     };
     if data.len() > MAX_PEER_MESSAGE_LENGTH {
         return;
     }
-    let Ok(message) = serde_json::from_str::<Value>(&data) else {
+    let Ok(message) = serde_json::from_str::<Value>(data) else {
         return;
     };
-    let id = message.get("id").cloned().unwrap_or(Value::Null);
-    let reply = |fields: Value| {
-        let mut answer = json!({ "id": id });
-        if let (Some(target), Some(more)) = (answer.as_object_mut(), fields.as_object()) {
-            target.extend(more.clone());
+    let mut turn = None;
+    if message.get("type").and_then(Value::as_str) == Some("actions") {
+        // Counted before it waits, so a slow screen's line of messages stays bounded.
+        let (budget, limit) = if batch_kind(&message).1 {
+            (&peer.moves, PEER_MOVES_PER_SECOND)
+        } else {
+            (&peer.requests, PEER_REQUESTS_PER_SECOND)
+        };
+        if !within_budget(budget, limit) {
+            answer_peer(shared, session, &message, rate_limited());
+            return;
         }
-        send_to_peer(&shared, session, answer);
-    };
+        turn = Some(Turn::take(&peer));
+    }
+    tokio::spawn(on_peer_message(shared.clone(), session, peer, message, turn));
+}
+
+async fn on_peer_message(
+    shared: Arc<Shared>,
+    session: u64,
+    peer: Arc<Peer>,
+    message: Value,
+    mut turn: Option<Turn>,
+) {
+    let reply = |fields: Value| answer_peer(&shared, session, &message, fields);
     let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
     if is_transfer(kind) {
         let Some(client) = cached_client(&shared, &peer) else {
@@ -2076,31 +2159,16 @@ async fn on_peer_message(shared: Arc<Shared>, session: u64, data: String) {
         reply(json!({ "ok": false, "error": "Unknown message" }));
         return;
     }
-    let list = message.get("actions").and_then(Value::as_array);
-    fn is_move(action: &Value) -> bool {
-        action.get("type").and_then(Value::as_str) == Some("move")
+    if let Some(turn) = turn.as_mut() {
+        turn.come().await;
     }
-    let all = |test: fn(&Value) -> bool| list.is_some_and(|l| !l.is_empty() && l.iter().all(test));
-    let moves_only = all(is_move);
-    // Typing (#2909): physical keys and moves only, a person's own Control, not an agent's.
-    let light = all(|a| is_move(a) || is_physical_key(a));
-    {
-        let (budget, limit) = if light {
-            (&peer.moves, PEER_MOVES_PER_SECOND)
-        } else {
-            (&peer.requests, PEER_REQUESTS_PER_SECOND)
-        };
-        if !within_budget(budget, limit) {
-            reply(rate_limited());
-            return;
-        }
-    }
+    let (moves_only, light) = batch_kind(&message);
     let client = if moves_only {
         cached_client(&shared, &peer)
     } else {
         peer_client(&shared, &peer, "view")
     };
-    // Closed while its access was checked: it is not done.
+    // Closed while it waited or its access was checked: it is not done.
     if peer.closed.load(Ordering::SeqCst) {
         return;
     }
@@ -2455,6 +2523,7 @@ async fn peer_offer(
         last_action: Mutex::new(Instant::now()),
         watchdog: AtomicBool::new(false),
         running: tokio::sync::RwLock::new(()),
+        last_turn: Mutex::new(None),
         requests: Mutex::new(Vec::new()),
         moves: Mutex::new(Vec::new()),
         transfer_client: Mutex::new(None),
@@ -3016,6 +3085,31 @@ mod tests {
     }
 
     #[test]
+    fn nothing_typed_where_it_may_be_a_password_is_shown() {
+        let shown = |value: Value, secure| Value::Object(without_typed(value.as_object().unwrap().clone(), secure));
+        let typed = json!({ "type": "type", "text": "hunter2" });
+        assert_eq!(shown(typed.clone(), false), typed);
+        assert_eq!(shown(typed, true), json!({ "type": "type" }));
+        for keys in ["a", "shift+a", "shift++", "a+shift", "space", " Space ", "A + Shift", "enter"] {
+            assert_eq!(shown(json!({ "type": "key", "keys": keys }), true), json!({ "type": "type" }));
+        }
+        // Review of !27: a batch that locks the Mac and types before the bridge reports the lock.
+        for action in [
+            json!({ "type": "key", "keys": "cmd+ctrl+q" }),
+            json!({ "type": "wait", "ms": 300 }),
+            json!({ "type": "type", "text": "hunter2", "method": "paste" }),
+            json!({ "type": "key", "keys": "enter" }),
+        ] {
+            let shown = shown(action, true);
+            assert!(shown.get("text").is_none() && shown.get("keys").is_none(), "{shown}");
+        }
+        let combo = json!({ "type": "key", "keys": "ctrl+l" });
+        assert_eq!(shown(combo.clone(), false), combo);
+        let click = json!({ "type": "click", "x": 1, "y": 2 });
+        assert_eq!(shown(click.clone(), true), click);
+    }
+
+    #[test]
     fn held_keys_follow_a_batch_that_ran() {
         let mut held = Vec::new();
         let batch = [
@@ -3543,6 +3637,7 @@ done
             last_action: Mutex::new(Instant::now()),
             watchdog: AtomicBool::new(false),
             running: tokio::sync::RwLock::new(()),
+            last_turn: Mutex::new(None),
             requests: Mutex::new(Vec::new()),
             moves: Mutex::new(Vec::new()),
             transfer_client: Mutex::new(None),
@@ -3919,6 +4014,70 @@ done
             );
             assert_eq!(lock(&fake.peer.display).as_deref(), Some("2"));
         }
+    }
+
+    /// A live view's moves to these x, as they arrive one by one.
+    #[cfg(unix)]
+    fn arrive(fake: &Fake, xs: std::ops::Range<u64>) {
+        // Its access as checked just now: no Host here to ask.
+        *lock(&fake.peer.transfer_client) = Some((Some(controller()), now_ms()));
+        for x in xs {
+            let message = json!({ "id": x, "type": "actions", "actions": [{ "type": "move", "x": x, "y": 1 }] });
+            receive(&fake.shared, 7, &message.to_string());
+        }
+    }
+
+    /// Where the fake helper was told to move, in order, once it got `count` moves (or 5 s).
+    #[cfg(unix)]
+    async fn moved(fake: &Fake, count: usize) -> Vec<u64> {
+        let mut xs = Vec::new();
+        for _ in 0..100 {
+            xs = requests_of(fake.dir.path())
+                .iter()
+                .filter(|r| r["op"] == "move")
+                .filter_map(|r| r["x"].as_f64().map(|x| x as u64))
+                .collect();
+            if xs.len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        xs
+    }
+
+    /// realtimex-link#18: a message that is held up is not passed by the ones after it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn input_waits_for_the_message_before_it() {
+        let fake = fake_view(&list_of(&[("1", true)]));
+        let held_up = Turn::take(&fake.peer);
+        arrive(&fake, 1..4);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(ops_of(fake.dir.path()).is_empty(), "nothing runs before the first is done");
+        drop(held_up);
+        assert_eq!(moved(&fake, 3).await, [1, 2, 3]);
+    }
+
+    /// The same with many at once on several threads, as rtx-linkd runs.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn input_runs_in_the_order_it_arrived() {
+        let fake = fake_view(&list_of(&[("1", true)]));
+        arrive(&fake, 0..50);
+        assert_eq!(moved(&fake, 50).await, (0..50).collect::<Vec<u64>>());
+    }
+
+    /// A view that closes drops what still waits: nothing of it runs later.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn input_still_waiting_when_its_view_closes_never_runs() {
+        let fake = fake_view(&list_of(&[("1", true)]));
+        let held_up = Turn::take(&fake.peer);
+        arrive(&fake, 1..4);
+        close_peer(&fake.shared, 7);
+        drop(held_up);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!ops_of(fake.dir.path()).iter().any(|op| op.starts_with("move")));
     }
 
     #[test]

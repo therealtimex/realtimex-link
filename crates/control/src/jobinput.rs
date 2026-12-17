@@ -2,12 +2,17 @@
 //! translated, as fixed-size datagrams on the SOCK_DGRAM socketpair the job made. rtx-control
 //! encodes them (one translator: I2, I5); the job (rtx-link `--launchd session`) decodes,
 //! checks (C2) and posts them with IOHIDPostEvent. No kind carries text or clipboard data.
+//! An event may ask for an answer (its sequence number, realtimex-link#18): the job then sends
+//! back macOS's result for everything since its last answer, so a post macOS refused is an
+//! error to the viewer, not a silent loss.
 //! Shared by rtx-control, rtx-link and rtx-linkd (`#[path]`); data only.
 
 /// The format's version: a datagram of another is refused.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Every datagram's size.
 pub const SIZE: usize = 20;
+/// An answer's size: never an event's, so neither end can take one for the other.
+pub const REPLY_SIZE: usize = 12;
 
 /// NX modifier bits a flags mask may carry: Caps Lock, Shift, Control, Option, Command, and their
 /// left/right device bits.
@@ -45,6 +50,7 @@ const FLAGS: u8 = 2;
 const MOUSE: u8 = 3;
 const SCROLL: u8 = 4;
 const RELEASE: u8 = 5;
+const REPLY: u8 = 0xFF;
 
 impl Event {
     pub fn encode(self) -> [u8; SIZE] {
@@ -147,9 +153,54 @@ impl Event {
     }
 }
 
+/// An event that asks for an answer: `sequence` (not 0) comes back in it.
+pub fn asking(event: Event, sequence: u32) -> [u8; SIZE] {
+    let mut out = event.encode();
+    out[16..20].copy_from_slice(&sequence.to_le_bytes());
+    out
+}
+
+/// The sequence number an event's answer carries; None when it asks for none.
+pub fn sequence(bytes: &[u8]) -> Option<u32> {
+    let raw = bytes.get(16..SIZE)?;
+    Some(u32::from_le_bytes(raw.try_into().ok()?)).filter(|&sequence| sequence != 0)
+}
+
+/// The job's answer: `status` is 0 when macOS took every event since the last answer, else the
+/// first error (an IOReturn).
+pub fn reply(sequence: u32, status: i32) -> [u8; REPLY_SIZE] {
+    let mut out = [0u8; REPLY_SIZE];
+    out[0] = VERSION;
+    out[1] = REPLY;
+    out[4..8].copy_from_slice(&sequence.to_le_bytes());
+    out[8..12].copy_from_slice(&status.to_le_bytes());
+    out
+}
+
+/// An answer's sequence number and status.
+pub fn read_reply(bytes: &[u8]) -> Option<(u32, i32)> {
+    if bytes.len() != REPLY_SIZE || bytes[0] != VERSION || bytes[1] != REPLY {
+        return None;
+    }
+    let sequence = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    Some((sequence, i32::from_le_bytes(bytes[8..12].try_into().ok()?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_goes_with_its_event_and_is_never_an_event() {
+        let event = Event::Key { code: 0, char_code: 97, orig_char_code: 97, down: true, flags: 0 };
+        assert_eq!(sequence(&event.encode()), None);
+        let asked = asking(event, 7);
+        assert_eq!((Event::decode(&asked), sequence(&asked)), (Some(event), Some(7)));
+        let refused = reply(7, 0xe000_02c1_u32 as i32);
+        assert_eq!(read_reply(&refused), Some((7, 0xe000_02c1_u32 as i32)));
+        assert_eq!(Event::decode(&refused), None);
+        assert_eq!(read_reply(&asked), None);
+    }
 
     #[test]
     fn every_kind_round_trips() {
@@ -169,7 +220,7 @@ mod tests {
         let key = Event::Key { code: 0, char_code: 97, orig_char_code: 97, down: true, flags: 0 }.encode();
         assert!(Event::decode(&key[..SIZE - 1]).is_none());
         let mut version = key;
-        version[0] = 2;
+        version[0] = VERSION + 1;
         assert!(Event::decode(&version).is_none());
         let mut kind = key;
         kind[1] = 9;

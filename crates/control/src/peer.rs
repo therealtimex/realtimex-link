@@ -421,7 +421,10 @@ impl Session {
     /// Handle one event; false ends the session.
     fn on_event(&mut self, event: Event) -> Result<bool> {
         match event {
-            Event::IceConnectionStateChange(IceConnectionState::Connected) if !self.connected => {
+            // Without a STUN server ICE may go straight to Completed (realtimex-link#18).
+            Event::IceConnectionStateChange(
+                IceConnectionState::Connected | IceConnectionState::Completed,
+            ) if !self.connected => {
                 self.connected = true;
                 let _ = self.to_main.send(ToMain::State {
                     session: self.id,

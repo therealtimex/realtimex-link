@@ -171,14 +171,6 @@ pub fn bridge_allows(session: Session, op: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Whether a Secure Input holder is the login window's own UI, by its executable's path (I4,
-/// Addendum 6): loginwindow, or SecurityAgent (the login window's password field).
-pub fn login_ui(path: &str) -> bool {
-    path == "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
-        || (path.starts_with("/System/Library/Frameworks/Security.framework/")
-            && path.ends_with("/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"))
-}
-
 /// What `launchctl print <job>` says about a job that was just loaded: Some(true) once it runs,
 /// Some(false) when launchd has removed it (Login Items refused to spawn it: "Unable to verify
 /// trusted spawn"), None while it is still starting. A starting job (`state = xpcproxy`) already
@@ -506,18 +498,6 @@ mod tests {
         assert_eq!(job_started(None), Some(false));
         assert_eq!(job_started(Some("gui/501/x = {\n\tstate = running\n\tpid = 647\n}")), Some(true));
         assert_eq!(job_started(Some("gui/501/x = {\n\tstate = xpcproxy\n\tpid = 25678\n}")), None);
-    }
-
-    #[test]
-    fn only_the_login_windows_own_ui_routes_input_to_the_job() {
-        assert!(login_ui("/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"));
-        assert!(login_ui(
-            "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
-        ));
-        // By path, not name: a copy elsewhere doesn't count.
-        assert!(!login_ui("/tmp/loginwindow"));
-        assert!(!login_ui("/Users/a/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"));
-        assert!(!login_ui("/Applications/Terminal.app/Contents/MacOS/Terminal"));
     }
 
     #[test]

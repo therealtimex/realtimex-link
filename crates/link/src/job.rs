@@ -10,6 +10,8 @@
 //! dropped without the sender finding out. Letting go (a key up, a button up, a modifier
 //! cleared) always goes through, whatever the rate (Review of !13). Nothing typed is logged (I7).
 //!
+//! An event that asks for it gets an answer with macOS's result (realtimex-link#18).
+//!
 //! [`Poster`] keeps that state and asks a [`Sink`] to post; the IOHID sink is macOS's, a
 //! recording one tests it.
 
@@ -193,7 +195,8 @@ pub use hid::serve;
 mod hid {
     use std::ffi::{c_char, c_void};
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::time::Instant;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use super::{jobinput, Event, Handled, Nx, Poster, Sink, NX_FLAGSCHANGED, NX_LMOUSEDRAGGED, NX_MOUSEMOVED, NX_OMOUSEDRAGGED, NX_RMOUSEDRAGGED, NX_SCROLLWHEELMOVED};
 
@@ -224,7 +227,10 @@ mod hid {
         fn IOServiceMatching(name: *const c_char) -> *mut c_void;
         fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
         fn IOServiceOpen(service: u32, task: u32, kind: u32, connect: *mut u32) -> i32;
+        fn IOServiceClose(connect: u32) -> i32;
         fn IOObjectRelease(object: u32) -> i32;
+        fn IORegistryGetRootEntry(port: u32) -> u32;
+        fn IORegistryEntryCreateCFProperty(entry: u32, key: *const c_void, allocator: *const c_void, options: u32) -> *const c_void;
         fn IOHIDPostEvent(
             connect: u32,
             kind: u32,
@@ -234,6 +240,22 @@ mod hid {
             flags: u32,
             options: u32,
         ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(object: *const c_void);
+        fn CFGetTypeID(object: *const c_void) -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(allocator: *const c_void, text: *const c_char, encoding: u32) -> *const c_void;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> bool;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: *const c_void) -> bool;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -246,28 +268,195 @@ mod hid {
         static mach_task_self_: u32;
     }
 
-    /// The HID system, as IOHIDPostEvent wants it.
-    fn hid_system() -> Option<u32> {
+    /// The HID system, as IOHIDPostEvent wants it; or why it can't be opened.
+    fn hid_system() -> Result<u32, i32> {
         // SAFETY: IOKit lookups by name; the service is released once opened.
         unsafe {
             let service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching(c"IOHIDSystem".as_ptr()));
             if service == 0 {
-                return None;
+                return Err(NO_DEVICE);
             }
             let mut connect = 0;
             // kIOHIDParamConnectType
             let status = IOServiceOpen(service, mach_task_self_, 1, &mut connect);
             IOObjectRelease(service);
-            (status == 0).then_some(connect)
+            if status == 0 {
+                Ok(connect)
+            } else {
+                Err(status)
+            }
         }
     }
 
-    struct Hid(u32);
+    /// kIOReturnNoDevice.
+    const NO_DEVICE: i32 = 0xe000_02c0_u32 as i32;
+    /// kIOReturnNotPrivileged: the caller isn't the console session's user.
+    const NOT_PRIVILEGED: i32 = 0xe000_02c1_u32 as i32;
+
+    /// The user macOS takes input from at the login window (realtimex-link#18): the console
+    /// session's, as the kernel lists it (`IOConsoleUsers`, what its own check reads). That may
+    /// be root, as this job is, or a system account (_windowserver). None once somebody has signed
+    /// in: root never posts into a person's session.
+    fn login_window_owner() -> Option<u32> {
+        // SAFETY: a plain getter.
+        if unsafe { libc::getuid() } != 0 {
+            return None;
+        }
+        // SAFETY: CF objects made here are released here; what is read from them is borrowed, and
+        // each value's type is checked before it is read.
+        unsafe {
+            let root = IORegistryGetRootEntry(kIOMasterPortDefault);
+            if root == 0 {
+                return None;
+            }
+            let key = |name: &std::ffi::CStr| CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100);
+            let users_key = key(c"IOConsoleUsers");
+            let users = IORegistryEntryCreateCFProperty(root, users_key, std::ptr::null(), 0);
+            IOObjectRelease(root);
+            CFRelease(users_key);
+            if users.is_null() {
+                return None;
+            }
+            let keys = [key(c"kCGSSessionOnConsoleKey"), key(c"kCGSessionLoginDoneKey"), key(c"kCGSSessionUserIDKey")];
+            let mut owner = None;
+            if CFGetTypeID(users) == CFArrayGetTypeID() {
+                for index in 0..CFArrayGetCount(users) {
+                    let user = CFArrayGetValueAtIndex(users, index);
+                    if user.is_null() || CFGetTypeID(user) != CFDictionaryGetTypeID() {
+                        continue;
+                    }
+                    let [on_console, signed_in, uid] = keys.map(|key| number(CFDictionaryGetValue(user, key)));
+                    if on_console.unwrap_or(0) != 0 && signed_in.unwrap_or(0) == 0 {
+                        owner = uid.and_then(|uid| u32::try_from(uid).ok());
+                    }
+                }
+            }
+            for key in keys {
+                CFRelease(key);
+            }
+            CFRelease(users);
+            owner
+        }
+    }
+
+    /// A CFNumber's or CFBoolean's value.
+    unsafe fn number(value: *const c_void) -> Option<i32> {
+        if value.is_null() {
+            return None;
+        }
+        // SAFETY: a live CF object; read as the type it says it is.
+        unsafe {
+            if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                return Some(i32::from(CFBooleanGetValue(value)));
+            }
+            let mut out = 0i32;
+            // kCFNumberSInt32Type
+            (CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, 3, (&mut out as *mut i32).cast()))
+                .then_some(out)
+        }
+    }
+
+    /// The HID system, opened when there is something to post (realtimex-link#18). launchd starts
+    /// this job before its session has the console, and macOS refuses to open it then: opening it
+    /// once at the start left the login window without input until the job was restarted.
+    struct Hid {
+        connect: Option<u32>,
+        /// Post as this user: macOS refused root (the login window's session has another owner).
+        owner: Option<u32>,
+        bounds: Bounds,
+        /// The first error since the last answer.
+        error: Option<i32>,
+    }
+
+    /// The displays' bounds, read on their own thread (realtimex-link#18): they come from
+    /// WindowServer, which may take seconds to answer at a busy lock screen, and no event waits
+    /// for it.
+    struct Bounds {
+        latest: Arc<Mutex<Option<(Area, Instant)>>>,
+        ask: mpsc::SyncSender<()>,
+    }
+
+    /// Left, top, right, bottom in global points.
+    type Area = (i32, i32, i32, i32);
+
+    /// What NX events can say: the limits when the displays' aren't known (macOS keeps the
+    /// pointer on a display itself).
+    const ANYWHERE: Area = (i16::MIN as i32, i16::MIN as i32, i16::MAX as i32, i16::MAX as i32);
+    /// Bounds older than this may be of another session's display mode.
+    const BOUNDS_LAST: Duration = Duration::from_secs(5);
+
+    impl Bounds {
+        fn new() -> Self {
+            let latest = Arc::new(Mutex::new(None));
+            let (ask, asked) = mpsc::sync_channel(1);
+            let shared = latest.clone();
+            std::thread::spawn(move || {
+                for () in asked {
+                    let area = displays_area().map(|area| (area, Instant::now()));
+                    *shared.lock().unwrap_or_else(|p| p.into_inner()) = area;
+                }
+            });
+            Bounds { latest, ask }
+        }
+
+        fn now(&self) -> Area {
+            let latest = *self.latest.lock().unwrap_or_else(|p| p.into_inner());
+            if latest.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(1)) {
+                // Full: already asked.
+                let _ = self.ask.try_send(());
+            }
+            latest.filter(|(_, at)| at.elapsed() < BOUNDS_LAST).map_or(ANYWHERE, |(area, _)| area)
+        }
+    }
 
     impl Hid {
-        fn send(&self, kind: u32, location: IOGPoint, data: &[u8; 128], flags: u32, options: u32) {
-            // SAFETY: data outlives the call and is larger than NXEventData.
-            unsafe { IOHIDPostEvent(self.0, kind, location, data.as_ptr().cast(), EVENT_DATA_VERSION, flags, options) };
+        fn new() -> Self {
+            Hid { connect: None, owner: None, bounds: Bounds::new(), error: None }
+        }
+
+        fn send(&mut self, kind: u32, location: IOGPoint, data: &[u8; 128], flags: u32, options: u32) {
+            // A connection from before a console change may refuse: once more on a new one.
+            let mut status = 0;
+            for _ in 0..3 {
+                let connect = match self.connect.map_or_else(hid_system, Ok) {
+                    Ok(connect) => *self.connect.insert(connect),
+                    Err(refused) => {
+                        status = refused;
+                        break;
+                    }
+                };
+                // SAFETY: data outlives the call and is larger than NXEventData. The effective user
+                // is the session's owner for the post only, then root again (the real one stays
+                // root); nothing else in this process depends on it meanwhile.
+                status = unsafe {
+                    let borrowed = self.owner.is_some_and(|owner| libc::seteuid(owner) == 0);
+                    let status = IOHIDPostEvent(connect, kind, location, data.as_ptr().cast(), EVENT_DATA_VERSION, flags, options);
+                    if borrowed && libc::seteuid(0) != 0 {
+                        // Not root any more: start again rather than go on as someone else.
+                        std::process::exit(1);
+                    }
+                    status
+                };
+                if status == 0 {
+                    return;
+                }
+                if status == NOT_PRIVILEGED && self.owner.is_none() {
+                    self.owner = login_window_owner().filter(|&owner| owner != 0);
+                    if self.owner.is_some() {
+                        continue;
+                    }
+                }
+                self.close();
+            }
+            self.error.get_or_insert(status);
+        }
+
+        fn close(&mut self) {
+            self.owner = None;
+            if let Some(connect) = self.connect.take() {
+                // SAFETY: a connection this opened, closed once.
+                unsafe { IOServiceClose(connect) };
+            }
         }
     }
 
@@ -301,34 +490,35 @@ mod hid {
             }
         }
 
-        fn bounds(&self) -> (i32, i32, i32, i32) {
-            let mut displays = [0u32; 16];
-            let mut count = 0u32;
-            // SAFETY: the buffer's length is passed.
-            if unsafe { CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) } != 0 || count == 0 {
-                return (0, 0, 0, 0);
-            }
-            let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-            for &display in &displays[..count as usize] {
-                // SAFETY: a display id CoreGraphics just listed.
-                let b = unsafe { CGDisplayBounds(display) };
-                left = left.min(b.x as i32);
-                top = top.min(b.y as i32);
-                right = right.max((b.x + b.width) as i32 - 1);
-                bottom = bottom.max((b.y + b.height) as i32 - 1);
-            }
-            (left, top, right, bottom)
+        fn bounds(&self) -> Area {
+            self.bounds.now()
         }
+    }
+
+    /// The union of the displays' bounds, from WindowServer.
+    fn displays_area() -> Option<Area> {
+        let mut displays = [0u32; 16];
+        let mut count = 0u32;
+        // SAFETY: the buffer's length is passed.
+        if unsafe { CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) } != 0 || count == 0 {
+            return None;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for &display in &displays[..count as usize] {
+            // SAFETY: a display id CoreGraphics just listed.
+            let b = unsafe { CGDisplayBounds(display) };
+            left = left.min(b.x as i32);
+            top = top.min(b.y as i32);
+            right = right.max((b.x + b.width) as i32 - 1);
+            bottom = bottom.max((b.y + b.height) as i32 - 1);
+        }
+        Some((left, top, right, bottom))
     }
 
     /// Post what arrives on `channel` until it closes. True when it closed cleanly; false after a
     /// malformed datagram or a burst past the rate (the caller ends the job).
     pub fn serve(channel: OwnedFd) -> bool {
-        let Some(connect) = hid_system() else {
-            // No HID system to post to: rtx-control's sends are dropped by the kernel, nothing waits.
-            return true;
-        };
-        let mut poster = Poster::new(Hid(connect), Instant::now());
+        let mut poster = Poster::new(Hid::new(), Instant::now());
         let mut buffer = [0u8; jobinput::SIZE + 1];
         loop {
             // SAFETY: a SOCK_DGRAM socketpair this process owns; one datagram per call, and a
@@ -347,6 +537,18 @@ mod hid {
             if poster.handle(event, Instant::now()) == Handled::Overflow {
                 eprintln!("job: input past the rate: released everything, ending");
                 return false;
+            }
+            if event == Event::Release {
+                // The bridge sends this when the console changes: the next input opens the HID
+                // system again, for the session that has the console then.
+                poster.sink.close();
+                poster.sink.error = None;
+            }
+            if let Some(sequence) = jobinput::sequence(&buffer[..length]) {
+                let answer = jobinput::reply(sequence, poster.sink.error.take().unwrap_or(0));
+                // SAFETY: one datagram on the same socketpair; never waits (a reader that is gone
+                // must not hold the job).
+                unsafe { libc::send(channel.as_raw_fd(), answer.as_ptr().cast(), answer.len(), libc::MSG_DONTWAIT) };
             }
         }
     }

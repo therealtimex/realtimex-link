@@ -143,6 +143,14 @@ struct Controller {
     capture_failing: Option<(Instant, Instant)>,
     next_peer: u64,
     to_main: Sender<Msg>,
+    /// The thread that takes live-view frames (macOS), from the first one on.
+    frames: Option<Sender<WantedFrame>>,
+    /// The thread that reads the displays again (macOS).
+    #[cfg(target_os = "macos")]
+    rereads: Option<Sender<(Value, Vec<Display>)>>,
+    /// The request being handled goes through the login-window job (macOS, locked or at the
+    /// login window).
+    via_job: bool,
     /// The accessibility runner (ax.rs, realtimex-ai-app#3055 §2.2).
     ax: crate::ax::Ax,
     /// AppKit's window-server connection, made on the first request that needs the screen or
@@ -172,12 +180,97 @@ impl ViewHealth {
     }
 }
 
+/// A live-view frame to take, and where it goes.
+struct WantedFrame {
+    session: u64,
+    max_width: u32,
+    display: Option<String>,
+    reply: Sender<peer::SessionIn>,
+}
+
+/// The frame, taken or failed, on its way back through the control loop.
+struct TakenFrame {
+    session: u64,
+    frame: Result<platform::Frame>,
+    reply: Sender<peer::SessionIn>,
+}
+
+/// The pause after a frame that took `took` (realtimex-link#18). CGDisplayCreateImage keeps a
+/// locked Mac's WindowServer busy, and typed keys go through WindowServer too: at most half its
+/// time goes to the picture. The lock screen's stream has at most 10 new pictures a second.
+fn frame_pause(from: platform::FrameFrom, took: Duration) -> Duration {
+    let tenth = Duration::from_millis(100);
+    match from {
+        platform::FrameFrom::Screen => Duration::ZERO,
+        platform::FrameFrom::LockStream => tenth.saturating_sub(took),
+        platform::FrameFrom::LockImage => took.clamp(tenth, Duration::from_secs(1)),
+    }
+}
+
+/// Take live-view frames on their own thread, one at a time, so a slow one (a locked Mac's takes
+/// up to seconds) never holds up the input that arrives meanwhile (realtimex-link#18).
+fn frame_thread(to_main: Sender<Msg>) -> Sender<WantedFrame> {
+    let (wanted, inbox) = mpsc::channel::<WantedFrame>();
+    std::thread::spawn(move || {
+        for WantedFrame { session, max_width, display, reply } in inbox {
+            let display = display.as_deref();
+            let started = Instant::now();
+            let frame = injected_unavailable(display).and_then(|()| capture_frame(max_width, display));
+            let took = started.elapsed();
+            if to_main.send(Msg::Frame(TakenFrame { session, frame, reply })).is_err() {
+                return;
+            }
+            std::thread::sleep(frame_pause(platform::frame_from(), took));
+        }
+    });
+    wanted
+}
+
+/// The displays, read again on their own thread (macOS).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct DisplaysRead {
+    /// The `displays` request to answer.
+    id: Value,
+    list: Result<Vec<Display>>,
+    /// What the read depended on ([`platform::capture_state`]).
+    state: u64,
+}
+
+/// Read the displays again on their own thread (realtimex-link#18): rtx-linkd asks every few
+/// seconds while a live view is open, and a locked Mac's WindowServer may take seconds to say,
+/// which no key should wait for. One at a time, in order.
+#[cfg(target_os = "macos")]
+fn displays_thread(to_main: Sender<Msg>) -> Sender<(Value, Vec<Display>)> {
+    let (wanted, inbox) = mpsc::channel::<(Value, Vec<Display>)>();
+    std::thread::spawn(move || {
+        for (id, known) in inbox {
+            let list = platform::displays_again(&known);
+            let state = platform::capture_state();
+            if to_main.send(Msg::Displays(DisplaysRead { id, list, state })).is_err() {
+                return;
+            }
+        }
+    });
+    wanted
+}
+
+/// Whether every display in `list` is in `known`: a new one's name is AppKit's to say, on the
+/// main thread.
+fn all_known(list: &[Display], known: &[Display]) -> bool {
+    list.iter().all(|display| known.iter().any(|k| k.info.id == display.info.id))
+}
+
 /// What the control loop waits for: a request line, stdin closing, a peer session, or the
 /// stall watch.
 enum Msg {
     Line(String),
     Eof,
     Peer(ToMain),
+    /// A live-view frame the frame thread took (macOS).
+    Frame(TakenFrame),
+    /// The displays, read again for a `displays` request (macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Displays(DisplaysRead),
     Stalled(CaptureStalled),
     /// An accessibility call finished on its worker thread: answered by its id.
     AxDone(crate::ax::Done),
@@ -318,6 +411,13 @@ impl Controller {
         if let Some(found) = self.displays.cached(id) {
             return Ok(found.clone());
         }
+        // Input at a locked screen never waits for WindowServer (realtimex-link#18): the list as
+        // last read, which a live view's `displays` requests keep current.
+        if self.via_job {
+            if let Ok(found) = displays::find(self.displays.list(), id) {
+                return Ok(found.clone());
+            }
+        }
         let list = self.read_displays()?;
         self.displays.set(list);
         displays::find(self.displays.list(), id).cloned()
@@ -385,6 +485,7 @@ impl Controller {
 
     fn handle(&mut self, request: &Value) -> Result<Value> {
         let op = request["op"].as_str().unwrap_or("");
+        self.via_job = request["via"].as_str() == Some("job");
         if !self.window_server && !matches!(op, "permissions" | "status") {
             platform::init_window_server();
             // Remote Control never reads a screenshot's text: no Vision pass per picture.
@@ -395,8 +496,8 @@ impl Controller {
         // macOS login window (realtimex-link#11 I4, C4): the daemon alone marks a request for
         // the job; every input request says where it goes, so none falls back by accident.
         #[cfg(target_os = "macos")]
-        if matches!(op, "move" | "button" | "keysym" | "key" | "scroll") {
-            let via_job = request["via"].as_str() == Some("job");
+        if matches!(op, "move" | "button" | "keysym" | "key" | "scroll" | "paste_text") {
+            let via_job = self.via_job;
             self.input()?.route(via_job);
         }
         match op {
@@ -974,6 +1075,10 @@ pub fn run() -> Result<()> {
         capture_failing: None,
         next_peer: 0,
         to_main: to_main.clone(),
+        frames: None,
+        #[cfg(target_os = "macos")]
+        rereads: None,
+        via_job: false,
         ax: crate::ax::Ax::default(),
         window_server: false,
     };
@@ -1045,6 +1150,15 @@ pub fn run() -> Result<()> {
                 controller.on_peer(event, &mut out);
                 continue;
             }
+            Msg::Displays(read) => {
+                let answer = controller.on_displays(read);
+                write_line(&mut out, &answer);
+                continue;
+            }
+            Msg::Frame(TakenFrame { session, frame, reply }) => {
+                controller.on_frame(session, frame, &reply);
+                continue;
+            }
         };
         if line.trim().is_empty() {
             continue;
@@ -1082,6 +1196,13 @@ pub fn run() -> Result<()> {
                 reply["id"] = id;
                 write_line(&mut out, &reply);
             }
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if op == "displays" && !controller.displays.list().is_empty() {
+            let to_main = controller.to_main.clone();
+            let rereads = controller.rereads.get_or_insert_with(|| displays_thread(to_main));
+            let _ = rereads.send((id, controller.displays.list().to_vec()));
             continue;
         }
         let result = controller.handle(&request);
@@ -1191,6 +1312,55 @@ impl Controller {
         json!({ "peers": peers, "captureFailing": failing })
     }
 
+    /// The displays were read again: keep them and answer.
+    fn on_displays(&mut self, read: DisplaysRead) -> Value {
+        let DisplaysRead { id, list, state } = read;
+        let answer = match list {
+            // A display that wasn't there before: read here, with its name.
+            Ok(list) if !all_known(&list, self.displays.list()) => self.handle(&json!({ "op": "displays" })),
+            Ok(mut list) => {
+                list.sort_by_key(|display| (display.info.x, display.info.y));
+                self.displays.set(self.unavailable.filter(list, state));
+                let infos: Vec<&displays::DisplayInfo> =
+                    self.displays.list().iter().map(|display| &display.info).collect();
+                Ok(json!({ "displays": infos }))
+            }
+            Err(error) => Err(error),
+        };
+        response(id, answer)
+    }
+
+    /// A live-view frame was taken, or failed: note it and send it to its view.
+    fn on_frame(
+        &mut self,
+        session: u64,
+        frame: Result<platform::Frame>,
+        reply: &Sender<peer::SessionIn>,
+    ) {
+        let frame = self.note_capture(frame);
+        // realtimex-link#17 QA: a frame counts when it was captured, or failed for a
+        // known reason (a display gone or unavailable, a locked screen), which the view
+        // shows. An unknown capture error (GNOME's "Unknown stream" after a helper before
+        // this one was stopped) doesn't: frameAgeMs then grows and rtx-linkd starts a new
+        // helper instead of answering errors forever.
+        let counts = match &frame {
+            Ok(_) => true,
+            Err(error) => error_code(error).is_some(),
+        };
+        let now = Instant::now();
+        self.capture_failing = match (counts, self.capture_failing) {
+            (true, _) => None,
+            (false, Some((first, _))) => Some((first, now)),
+            (false, None) => Some((now, now)),
+        };
+        let _ = reply.send(peer::SessionIn::Frame(frame));
+        if counts {
+            if let Some(view) = self.views.get_mut(&session) {
+                view.last_frame = Some(Instant::now());
+            }
+        }
+    }
+
     /// A peer session's request (a frame) or report (DataChannel text, state).
     fn on_peer(&mut self, event: ToMain, out: &mut impl Write) {
         match event {
@@ -1200,6 +1370,14 @@ impl Controller {
                 display,
                 reply,
             } => {
+                // macOS only: elsewhere captures are quick, and tied to this thread's desktop
+                // (Windows) or to the input session (GNOME Wayland).
+                if cfg!(target_os = "macos") {
+                    let to_main = self.to_main.clone();
+                    let frames = self.frames.get_or_insert_with(|| frame_thread(to_main));
+                    let _ = frames.send(WantedFrame { session, max_width, display, reply });
+                    return;
+                }
                 let display = display.as_deref();
                 let frame = injected_unavailable(display).and_then(|()| {
                     if platform::screenshot_needs_input() {
@@ -1208,28 +1386,7 @@ impl Controller {
                         capture_frame(max_width, display)
                     }
                 });
-                let frame = self.note_capture(frame);
-                // realtimex-link#17 QA: a frame counts when it was captured, or failed for a
-                // known reason (a display gone or unavailable, a locked screen), which the view
-                // shows. An unknown capture error (GNOME's "Unknown stream" after a helper before
-                // this one was stopped) doesn't: frameAgeMs then grows and rtx-linkd starts a new
-                // helper instead of answering errors forever.
-                let counts = match &frame {
-                    Ok(_) => true,
-                    Err(error) => error_code(error).is_some(),
-                };
-                let now = Instant::now();
-                self.capture_failing = match (counts, self.capture_failing) {
-                    (true, _) => None,
-                    (false, Some((first, _))) => Some((first, now)),
-                    (false, None) => Some((now, now)),
-                };
-                let _ = reply.send(peer::SessionIn::Frame(frame));
-                if counts {
-                    if let Some(view) = self.views.get_mut(&session) {
-                        view.last_frame = Some(Instant::now());
-                    }
-                }
+                self.on_frame(session, frame, &reply);
             }
             ToMain::DisplayLost {
                 session,
@@ -1264,6 +1421,19 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_screens_frames_leave_time_for_input() {
+        let ms = Duration::from_millis;
+        use platform::FrameFrom::{LockImage, LockStream, Screen};
+        assert_eq!(frame_pause(LockImage, ms(20)), ms(100));
+        assert_eq!(frame_pause(LockImage, ms(600)), ms(600));
+        assert_eq!(frame_pause(LockImage, ms(9000)), ms(1000));
+        // Pushed pictures cost WindowServer nothing more: only their own rate.
+        assert_eq!(frame_pause(LockStream, ms(20)), ms(80));
+        assert_eq!(frame_pause(LockStream, ms(600)), ms(0));
+        assert_eq!(frame_pause(Screen, ms(20)), ms(0));
+    }
 
     #[test]
     fn a_gone_mutter_session_is_recognised() {

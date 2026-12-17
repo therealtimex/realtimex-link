@@ -15,6 +15,10 @@ const BINARIES: &[&str] = &[
     "C:\\Program Files\\Tailscale\\tailscale.exe",
 ];
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// For `detect`, which nobody waits for: a Mac busy locking its screen took 2.94 s to answer.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(8);
+/// This many checks in a row without an answer, and Tailscale counts as down.
+const MISSES: u32 = 3;
 
 #[cfg(test)]
 thread_local! {
@@ -36,7 +40,19 @@ pub fn is_tailscale_ipv4(address: &str) -> bool {
     })
 }
 
-async fn run(binary: &str, args: &[&str]) -> Option<String> {
+/// What came of running the CLI.
+enum Ran {
+    Said(String),
+    /// Not there, or it failed.
+    Failed,
+    TimedOut,
+}
+
+/// The CLI was there and didn't answer in time: neither up nor down (realtimex-link#18).
+#[derive(Debug, PartialEq)]
+pub struct NoAnswer;
+
+async fn run(binary: &str, args: &[&str], timeout: Duration) -> Ran {
     // util::tokio_command: no console window flashing up every minute on Windows.
     let mut command = crate::util::tokio_command(binary);
     command
@@ -44,14 +60,32 @@ async fn run(binary: &str, args: &[&str]) -> Option<String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    match tokio::time::timeout(timeout, command.output()).await {
+        Err(_) => Ran::TimedOut,
+        Ok(Ok(output)) if output.status.success() => {
+            Ran::Said(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(_) => Ran::Failed,
+    }
+}
+
+/// What to go by after a check: its answer, or the last `known` one while only a few checks in a
+/// row (`misses`) had none. One slow answer used to count as down and ended every live view.
+pub fn settle(
+    known: Option<Tailnet>,
+    answer: Result<Option<Tailnet>, NoAnswer>,
+    misses: &mut u32,
+) -> Option<Tailnet> {
+    match answer {
+        Ok(tailnet) => {
+            *misses = 0;
+            tailnet
+        }
+        Err(NoAnswer) => {
+            *misses = misses.saturating_add(1);
+            known.filter(|_| *misses < MISSES)
+        }
+    }
 }
 
 /// The address from `tailscale status --json`, or None when it is not running there.
@@ -85,24 +119,24 @@ pub fn parse_status(output: &str) -> Option<Option<Tailnet>> {
 /// Without the CLI, only an interface Tailscale itself made counts: an address in 100.64.0.0/10
 /// alone is not enough, since mobile carriers and ISPs hand out the same range (CGNAT), and their
 /// other customers must not reach this computer's sign-in.
-pub async fn detect() -> Option<Tailnet> {
+pub async fn detect() -> Result<Option<Tailnet>, NoAnswer> {
     #[cfg(test)]
     DETECTS.with(|count| count.set(count.get() + 1));
+    let mut timed_out = false;
     for binary in BINARIES {
-        let Some(output) = run(
-            binary,
-            &["status", "--json", "--self=true", "--peers=false"],
-        )
-        .await
-        else {
-            continue;
-        };
-        if let Some(found) = parse_status(&output) {
-            return found;
+        let args = ["status", "--json", "--self=true", "--peers=false"];
+        match run(binary, &args, STATUS_TIMEOUT).await {
+            Ran::Said(output) => {
+                if let Some(found) = parse_status(&output) {
+                    return Ok(found);
+                }
+            }
+            Ran::Failed => {}
+            Ran::TimedOut => timed_out = true,
         }
     }
-    if_addrs::get_if_addrs()
-        .ok()?
+    let found = if_addrs::get_if_addrs()
+        .unwrap_or_default()
         .into_iter()
         .find_map(|interface| {
             let ip = interface.ip().to_string();
@@ -113,7 +147,11 @@ pub async fn detect() -> Option<Tailnet> {
                 address: ip,
                 dns_name: None,
             })
-        })
+        });
+    if found.is_none() && timed_out {
+        return Err(NoAnswer);
+    }
+    Ok(found)
 }
 
 /// An interface Tailscale makes: `tailscale0` (and other `tailscale*`) on Linux, the adapter
@@ -133,7 +171,7 @@ pub async fn login_of(address: &str) -> Option<String> {
         return None;
     }
     for binary in BINARIES {
-        let Some(output) = run(binary, &["whois", "--json", address]).await else {
+        let Ran::Said(output) = run(binary, &["whois", "--json", address], TIMEOUT).await else {
             continue;
         };
         let Ok(whois) = serde_json::from_str::<Value>(&output) else {
@@ -171,6 +209,34 @@ mod tests {
             Some(None)
         );
         assert_eq!(parse_status("not json"), None);
+    }
+
+    #[test]
+    fn a_slow_answer_is_not_tailscale_being_down() {
+        let up = Some(Tailnet { address: "100.64.0.5".into(), dns_name: None });
+        let mut misses = 0;
+        for _ in 1..MISSES {
+            assert_eq!(settle(up.clone(), Err(NoAnswer), &mut misses), up);
+        }
+        // An answer starts the count again.
+        assert_eq!(settle(up.clone(), Ok(up.clone()), &mut misses), up);
+        assert_eq!(settle(up.clone(), Err(NoAnswer), &mut misses), up);
+        // It said it is down: at once.
+        assert_eq!(settle(up.clone(), Ok(None), &mut misses), None);
+        // Nothing known, nothing kept; and not forever.
+        assert_eq!(settle(None, Err(NoAnswer), &mut misses), None);
+        misses = MISSES - 1;
+        assert_eq!(settle(up, Err(NoAnswer), &mut misses), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_that_hangs_is_told_from_one_that_fails() {
+        let ms = Duration::from_millis;
+        assert!(matches!(run("sleep", &["5"], ms(100)).await, Ran::TimedOut));
+        assert!(matches!(run("false", &[], ms(5000)).await, Ran::Failed));
+        assert!(matches!(run("no-such-cli-18", &[], ms(5000)).await, Ran::Failed));
+        assert!(matches!(run("echo", &["hi"], ms(5000)).await, Ran::Said(said) if said == "hi\n"));
     }
 
     #[test]

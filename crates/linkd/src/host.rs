@@ -1187,20 +1187,24 @@ impl Host {
     fn watch_tailscale(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut misses = 0;
             loop {
-                let tailnet = tailscale::detect().await;
+                let answer = tailscale::detect().await;
                 let Some(host) = weak.upgrade() else { return };
                 if host.state().stopped {
                     return;
                 }
                 {
                     let mut state = host.state();
-                    state.tailscale = tailnet;
+                    state.tailscale = tailscale::settle(state.tailscale.take(), answer, &mut misses);
                     state.tailscale_checked = true;
                 }
                 // Also the retry for a listener that failed to start (as the old 60 s recheck):
                 // with nothing to change, reconcile returns at once.
                 host.reconcile().await;
+                if misses == 1 {
+                    (host.log)("[remote-control] Tailscale didn't answer in time; asking again");
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(TAILSCALE_INTERVAL) => {}
                     _ = host.tailscale_poke.notified() => {}

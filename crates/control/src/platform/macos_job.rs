@@ -8,7 +8,10 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::OnceLock;
 
-use crate::jobinput::Event;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::jobinput::{self, Event};
 
 static CHANNEL: OnceLock<OwnedFd> = OnceLock::new();
 
@@ -36,20 +39,102 @@ fn unavailable(message: &str) -> anyhow::Error {
     super::super::InputError { code: "input-unavailable", message: message.to_string() }.into()
 }
 
-/// Send the events, in order.
+/// How long the job may take to answer. It posts in milliseconds; its first post asks TCC and
+/// WindowServer, which take longer at a busy lock screen.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+/// Send the events, in order, and wait for the job to say macOS took them (realtimex-link#18):
+/// a request is only performed when they were posted.
 pub fn send(events: &[Event]) -> anyhow::Result<()> {
+    // Never 0 (no answer asked), and not an earlier helper's numbers: its late answers may still
+    // be on the channel, which outlives each helper.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let Some(last) = events.len().checked_sub(1) else {
+        return Ok(());
+    };
+    let sequence = (std::process::id() << 12).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)).max(1);
     let channel = CHANNEL
         .get()
         .ok_or_else(|| unavailable("Input at the login window isn't available in this session"))?;
-    for event in events {
-        let bytes = event.encode();
+    for (index, event) in events.iter().enumerate() {
+        let bytes = if index == last { jobinput::asking(*event, sequence) } else { event.encode() };
         // SAFETY: one datagram on the SOCK_DGRAM socketpair this process owns.
         let sent = unsafe { libc::send(channel.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) };
         if sent != bytes.len() as isize {
             return Err(unavailable("The login window's input didn't answer"));
         }
     }
-    Ok(())
+    match answer(channel, sequence) {
+        Some(0) => Ok(()),
+        // The code only (an IOReturn): nothing typed.
+        Some(status) => Err(unavailable(&format!("macOS didn't take the input (0x{:08x})", status as u32))),
+        None => Err(unavailable("The login window's input didn't answer")),
+    }
+}
+
+/// The job's answer to `sequence`, skipping older ones; None when none came in time.
+fn answer(channel: &OwnedFd, sequence: u32) -> Option<i32> {
+    let deadline = Instant::now() + ANSWER_LIMIT;
+    let mut buffer = [0u8; jobinput::SIZE];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let mut ready = libc::pollfd { fd: channel.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd, and a read into a buffer whose length is passed; never waits past
+        // the poll.
+        let read = unsafe {
+            if libc::poll(&mut ready, 1, left.as_millis().max(1) as libc::c_int) < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return None;
+            }
+            libc::recv(channel.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_DONTWAIT)
+        };
+        if read < 0 {
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
+                _ => return None,
+            }
+        }
+        if read == 0 {
+            return None;
+        }
+        if let Some((answered, status)) = jobinput::read_reply(&buffer[..read as usize]) {
+            if answered == sequence {
+                return Some(status);
+            }
+        }
+    }
+}
+
+/// A text at most this long is typed through the job: passwords, not documents (the job also
+/// has a rate limit).
+const MAX_TEXT: usize = 256;
+
+/// `text` as the keys that type it (realtimex-link#18): a paste doesn't reach a password field
+/// at the login window or the lock screen, so it is typed there. Checked whole first: nothing is
+/// typed when a character has no key. A line break at the end (copied with the text) is dropped,
+/// never pressed as Return.
+pub fn text_keys(text: &str) -> anyhow::Result<Vec<(u16, char, bool)>> {
+    let text = text.trim_end_matches(['\r', '\n']);
+    let refused = |message: &str| super::super::InputError { code: "text-not-typeable", message: message.to_string() };
+    if text.chars().count() > MAX_TEXT {
+        return Err(refused("That text is too long to type at the login window or the lock screen").into());
+    }
+    text.chars()
+        .map(|c| {
+            (!c.is_control())
+                .then(|| super::char_key(c))
+                .flatten()
+                .map(|(code, shift)| (code, c, shift))
+                .ok_or_else(|| {
+                    refused(
+                        "Nothing was typed: that text has a character this Mac's login window or lock screen \
+                         can't be sent from here. Type it with the keyboard instead.",
+                    )
+                    .into()
+                })
+        })
+        .collect()
 }
 
 /// NX Shift bit, the same value as kCGEventFlagMaskShift.
@@ -92,6 +177,33 @@ pub fn key_events(code: u16, character: Option<char>, needs_shift: bool, held: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_password_is_typed_whole_or_not_at_all() {
+        let keys = text_keys("aB1!\n").expect("US characters");
+        let typed: String = keys.iter().map(|&(_, c, _)| c).collect();
+        assert_eq!(typed, "aB1!", "no Return for the copied line break");
+        assert_eq!(keys.iter().map(|&(_, _, shift)| shift).collect::<Vec<_>>(), [false, true, false, true]);
+        for text in ["ab\u{1ec7}", "a\nb", "a\tb"] {
+            let error = text_keys(text).unwrap_err();
+            let code = error.downcast_ref::<super::super::super::InputError>().map(|e| e.code);
+            assert_eq!(code, Some("text-not-typeable"), "{text:?}");
+        }
+        assert!(text_keys(&"a".repeat(MAX_TEXT + 1)).is_err());
+    }
+
+    #[test]
+    fn the_answer_to_this_request_is_the_one_that_counts() {
+        use std::os::fd::IntoRawFd;
+        let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        // SAFETY: the socket's own fd, owned from here on.
+        let ours = unsafe { OwnedFd::from_raw_fd(ours.into_raw_fd()) };
+        theirs.send(&jobinput::reply(4, 0)).unwrap();
+        theirs.send(&jobinput::reply(5, -536870207)).unwrap();
+        assert_eq!(answer(&ours, 5), Some(-536870207));
+        drop(theirs);
+        assert_eq!(answer(&ours, 6), None);
+    }
 
     #[test]
     fn keys_that_type_nothing_still_carry_their_codes() {

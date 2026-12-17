@@ -43,8 +43,8 @@ extern "C" {
     fn CFBooleanGetValue(boolean: *const std::ffi::c_void) -> bool;
 }
 
-/// This session's console state: whether it has the console, and whether the login window holds
-/// Secure Input (I4: the job posts then): loginwindow, or SecurityAgent for its password field.
+/// This session's console state: whether it has the console, and whether it shows the login
+/// window or a locked screen, whose password field takes Secure Input (I4: the job posts then).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Console {
     pub on_console: bool,
@@ -60,10 +60,8 @@ fn console() -> Console {
         }
         let key = |name: &std::ffi::CStr| CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100);
         let on_key = key(c"kCGSSessionOnConsoleKey");
-        let secure_key = key(c"kCGSSessionSecureInputPID");
         let locked_key = key(c"CGSSessionScreenIsLocked");
         let on = CFDictionaryGetValue(dictionary, on_key);
-        let secure = CFDictionaryGetValue(dictionary, secure_key);
         let locked = CFDictionaryGetValue(dictionary, locked_key);
         // A number (1) in the session dictionary, or a boolean: either counts.
         let number = |value: *const std::ffi::c_void| -> Option<i32> {
@@ -79,16 +77,16 @@ fn console() -> Console {
                 .then_some(out)
         };
         let on_console = number(on).is_some_and(|value| value != 0);
-        // The job posts only at the login window (this bridge is root's) or a locked screen
-        // (Addendum 6): an administrator's password dialog in an unlocked session also holds
-        // Secure Input through SecurityAgent, and stays on CGEventPost.
+        // The job posts at the login window (this bridge is root's) and while the screen is
+        // locked, whether or not the password field has the focus (realtimex-link#18): its
+        // Secure Input comes and goes there, this report is up to a second old, and what
+        // CGEventPost sends meanwhile is dropped without an error. An administrator's password
+        // dialog in an unlocked session stays on CGEventPost (Addendum 6).
         // SAFETY: a plain getter.
         let login_window = libc::getuid() == 0;
         let screen_locked = number(locked).is_some_and(|value| value != 0);
-        let secure_input = (login_window || screen_locked)
-            && number(secure).is_some_and(|pid| pid > 0 && os::process_path(pid).as_deref().is_some_and(policy::login_ui));
+        let secure_input = (login_window && on_console) || screen_locked;
         CFRelease(on_key);
-        CFRelease(secure_key);
         CFRelease(locked_key);
         CFRelease(dictionary);
         Console { on_console, secure_input }
