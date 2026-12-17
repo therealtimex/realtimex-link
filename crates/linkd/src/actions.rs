@@ -338,45 +338,17 @@ pub fn plan_actions(actions: Option<&Value>, live_view: bool) -> Result<Vec<Vec<
         .collect()
 }
 
-/// What a batch did.
-#[derive(Debug, PartialEq)]
-pub struct Ran {
-    /// How many actions ran.
-    pub performed: usize,
-    /// The login window or the lock screen was in front at some point of it, so anything it
-    /// typed may be a password (realtimex-link#18).
-    pub secure: bool,
-}
-
 /// Run a batch on `display` (None: the primary; realtimex-link#12): its pointer moves land
-/// there.
+/// there. Resolves with how many actions ran.
 pub async fn run_actions(
     backend: &Arc<Backend>,
     actions: Option<&Value>,
     live_view: bool,
     display: Option<&str>,
-) -> Result<Ran, ApiError> {
+) -> Result<usize, ApiError> {
     let plans = plan_actions(actions, live_view)?;
-    run_plans(
-        &plans,
-        display,
-        || crate::helper::input_via_job("key"),
-        |name, params| async move { backend.call(&name, params).await.map(|_| ()) },
-    )
-    .await
-}
-
-/// [`run_actions`] once checked. `secure` is asked before and after every step, not once: an
-/// action or a wait may lock or unlock the screen in the middle of the batch.
-async fn run_plans<F: std::future::Future<Output = Result<(), ApiError>>>(
-    plans: &[Vec<Value>],
-    display: Option<&str>,
-    secure: impl Fn() -> bool,
-    call: impl Fn(String, Value) -> F,
-) -> Result<Ran, ApiError> {
     let mut sent = 0usize;
-    let mut was_secure = secure();
-    for ops in plans {
+    for ops in &plans {
         for step in ops {
             let mut params = step.as_object().cloned().unwrap_or_default();
             let name = params
@@ -388,15 +360,15 @@ async fn run_plans<F: std::future::Future<Output = Result<(), ApiError>>>(
                 let ms = params.get("ms").and_then(Value::as_u64).unwrap_or(0);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             } else {
-                call(name, Value::Object(params))
+                backend
+                    .call(&name, Value::Object(params))
                     .await
                     .map_err(|error| delivered(error, sent))?;
                 sent += 1;
             }
-            was_secure |= secure();
         }
     }
-    Ok(Ran { performed: plans.len(), secure: was_secure })
+    Ok(plans.len())
 }
 
 /// A failed input op as the caller must read it (realtimex-ai-app#3055): input may have landed
@@ -415,49 +387,6 @@ fn delivered(error: ApiError, sent: usize) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Run `actions`; the op numbered `lock_at` locks the screen, `unlock_at` unlocks it.
-    async fn ran(actions: Value, locked: bool, lock_at: usize, unlock_at: usize) -> Ran {
-        let locked = std::cell::Cell::new(locked);
-        let count = std::cell::Cell::new(0);
-        let plans = plan_actions(Some(&actions), false).unwrap();
-        run_plans(
-            &plans,
-            None,
-            || locked.get(),
-            |_, _| {
-                count.set(count.get() + 1);
-                if count.get() == lock_at {
-                    locked.set(true);
-                }
-                if count.get() == unlock_at {
-                    locked.set(false);
-                }
-                std::future::ready(Ok(()))
-            },
-        )
-        .await
-        .unwrap()
-    }
-
-    /// Review of !27: the password screen may come or go in the middle of a batch.
-    #[tokio::test]
-    async fn a_batch_is_secure_when_the_screen_was_locked_at_any_point() {
-        let lock_then_type = json!([
-            { "type": "key", "keys": "cmd+ctrl+q" },
-            { "type": "wait", "ms": 1 },
-            { "type": "type", "text": "hunter2" },
-        ]);
-        let secure = Ran { performed: 3, secure: true };
-        assert_eq!(ran(lock_then_type.clone(), false, 3, 0).await, secure);
-        assert_eq!(ran(lock_then_type.clone(), false, 0, 0).await, Ran { performed: 3, secure: false });
-        let type_then_unlock = json!([
-            { "type": "type", "text": "hunter2" },
-            { "type": "key", "keys": "enter" },
-            { "type": "wait", "ms": 1 },
-        ]);
-        assert_eq!(ran(type_then_unlock, true, 0, 2).await, secure);
-    }
 
     #[test]
     fn plans_like_the_javascript_server() {

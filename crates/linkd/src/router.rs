@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
-use crate::actions::{is_physical_key, run_actions, Ran};
+use crate::actions::{is_physical_key, run_actions};
 use crate::audit::{self, Outcome, Who};
 use crate::backend::Backend;
 use crate::clients::Authenticated;
@@ -1133,11 +1133,11 @@ fn describe_action(
     shown
 }
 
-/// At the login window and the lock screen (`secure`) what is typed is a password: the live
+/// Where typing may be a password (`hide`, see [`crate::helper::typing_may_be_password`]) the live
 /// views are told that something was typed, never what (realtimex-link#18). Key names are left
 /// out whole: `a+shift` and `space` type a character too.
-fn without_typed(mut shown: serde_json::Map<String, Value>, secure: bool) -> serde_json::Map<String, Value> {
-    if secure {
+fn without_typed(mut shown: serde_json::Map<String, Value>, hide: bool) -> serde_json::Map<String, Value> {
+    if hide {
         shown.remove("text");
         if shown.remove("keys").is_some() {
             shown.insert("type".into(), json!("type"));
@@ -1157,7 +1157,7 @@ async fn perform_actions(
     display: Option<&str>,
     shown_on: Option<&str>,
 ) -> ApiResult<Value> {
-    let Ran { performed, secure } = run_actions(&shared.backend, actions, live_view, display).await?;
+    let performed = run_actions(&shared.backend, actions, live_view, display).await?;
     // A person's pointer moves and keystrokes are not news for the other live views, nor for
     // the log.
     if quiet {
@@ -1178,7 +1178,10 @@ async fn perform_actions(
             .get(&(client.id().to_string(), display.map(str::to_string)))
             .copied();
         *lock(&shared.last_action) = Some((
-            without_typed(describe_action(action, client, size, shown_on), secure),
+            without_typed(
+                describe_action(action, client, size, shown_on),
+                crate::helper::typing_may_be_password(),
+            ),
             client.id().to_string(),
         ));
         announce_action(shared);
@@ -3029,13 +3032,23 @@ mod tests {
     }
 
     #[test]
-    fn nothing_typed_at_the_lock_screen_is_shown() {
+    fn nothing_typed_where_it_may_be_a_password_is_shown() {
         let shown = |value: Value, secure| Value::Object(without_typed(value.as_object().unwrap().clone(), secure));
         let typed = json!({ "type": "type", "text": "hunter2" });
         assert_eq!(shown(typed.clone(), false), typed);
         assert_eq!(shown(typed, true), json!({ "type": "type" }));
         for keys in ["a", "shift+a", "shift++", "a+shift", "space", " Space ", "A + Shift", "enter"] {
             assert_eq!(shown(json!({ "type": "key", "keys": keys }), true), json!({ "type": "type" }));
+        }
+        // Review of !27: a batch that locks the Mac and types before the bridge reports the lock.
+        for action in [
+            json!({ "type": "key", "keys": "cmd+ctrl+q" }),
+            json!({ "type": "wait", "ms": 300 }),
+            json!({ "type": "type", "text": "hunter2", "method": "paste" }),
+            json!({ "type": "key", "keys": "enter" }),
+        ] {
+            let shown = shown(action, true);
+            assert!(shown.get("text").is_none() && shown.get("keys").is_none(), "{shown}");
         }
         let combo = json!({ "type": "key", "keys": "ctrl+l" });
         assert_eq!(shown(combo.clone(), false), combo);

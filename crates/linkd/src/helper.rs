@@ -150,6 +150,13 @@ pub fn input_via_job(op: &str) -> bool {
     }
 }
 
+/// Whether typing here may be the computer's password: always on a Mac, which may be at its login
+/// window or lock screen. The session bridge isn't asked: it reports a lock up to a second late,
+/// and a password typed meanwhile would be shown (realtimex-link#18, review).
+pub fn typing_may_be_password() -> bool {
+    cfg!(target_os = "macos")
+}
+
 #[cfg(windows)]
 mod session {
     use std::path::Path;
