@@ -9,6 +9,7 @@
 //! When macOS stops it (an error, the display going away), the next request starts a new one, so
 //! a live view recovers instead of showing the last picture forever.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -175,10 +176,44 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams {
 /// recently.
 const MAX_STREAMS: usize = 4;
 
+/// Whether ScreenCaptureKit's own scaling was found to give black here: an Intel Iris Mac mini on
+/// macOS 15 sends every scaled-down stream black and the full-size one right (realtimex-link#18).
+static SCALES_BLACK: AtomicBool = AtomicBool::new(false);
+/// The last full-size frame scaled here, with the width it was asked for.
+static SCALED: Mutex<Option<(u64, u32, Frame)>> = Mutex::new(None);
+
+/// The newest frame of `display` (None: the main display) at most `max_width` wide. Scaled by
+/// ScreenCaptureKit, or here from the full-size stream on a Mac where that comes out black.
+pub fn display_frame(display: Option<u32>, max_width: u32) -> Result<Frame> {
+    if !SCALES_BLACK.load(Ordering::Relaxed) {
+        let frame = streamed_frame(display, max_width)?;
+        // Narrower than asked for: full size, nothing was scaled.
+        if frame.width + 1 < max_width || !frame.is_black() {
+            return Ok(frame);
+        }
+        let full = streamed_frame(display, u32::MAX)?;
+        if full.width <= frame.width || full.is_black() {
+            return Ok(frame);
+        }
+        SCALES_BLACK.store(true, Ordering::Relaxed);
+    }
+    let full = streamed_frame(display, u32::MAX)?;
+    let mut scaled = SCALED.lock().unwrap();
+    if let Some((seq, width, frame)) = &*scaled {
+        if (*seq, *width) == (full.seq, max_width) {
+            return Ok(frame.clone());
+        }
+    }
+    let seq = full.seq;
+    let frame = full.fitted(max_width);
+    *scaled = Some((seq, max_width, frame.clone()));
+    Ok(frame)
+}
+
 /// The newest frame of `display` (None: the main display) at most `max_width` wide, from the
 /// running stream (started on first use, and again after a size change or after macOS stopped it).
 /// A new `seq` only when the screen changed.
-pub fn display_frame(display: Option<u32>, max_width: u32) -> Result<Frame> {
+fn streamed_frame(display: Option<u32>, max_width: u32) -> Result<Frame> {
     // The main display's id costs nothing to ask (no gate), so a known stream is found without
     // listing the displays.
     let key = display.unwrap_or_else(|| objc2_core_graphics::CGMainDisplayID());

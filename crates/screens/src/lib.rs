@@ -50,8 +50,7 @@ pub fn next_frame_seq() -> u64 {
 
 impl Frame {
     /// `img` scaled down to at most `max_width` pixels wide, with even sides (the 4:2:0 encoder
-    /// needs them). macOS scales in ScreenCaptureKit instead.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    /// needs them). macOS scales in ScreenCaptureKit where that works (macos_stream.rs).
     pub fn scaled(img: &crate::image::Bgra, max_width: u32) -> Frame {
         let (w, h) = crate::image::fit_width(img.width, img.height, max_width as usize);
         let (w, h) = ((w & !1).max(2), (h & !1).max(2));
@@ -61,6 +60,58 @@ impl Frame {
             height: h as u32,
             seq: 0,
         }
+    }
+
+    /// This picture at most `max_width` wide, with its number: itself when it already fits.
+    pub fn fitted(self, max_width: u32) -> Frame {
+        if self.width <= max_width && self.width % 2 == 0 && self.height % 2 == 0 {
+            return self;
+        }
+        let img = crate::image::Bgra {
+            width: self.width as usize,
+            height: self.height as usize,
+            stride: self.width as usize * 4,
+            data: &self.data,
+        };
+        Frame { seq: self.seq, ..Frame::scaled(&img, max_width) }
+    }
+
+    /// Whether the picture is black but for a few stray pixels.
+    pub fn is_black(&self) -> bool {
+        let stray = self.width as usize * self.height as usize / 1000;
+        let mut lit = self.data.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().any(|&c| c > 8));
+        lit.nth(stray).is_none()
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    fn frame(width: u32, height: u32, fill: u8) -> Frame {
+        Frame { data: vec![fill; (width * height * 4) as usize].into(), width, height, seq: 7 }
+    }
+
+    #[test]
+    fn a_fitted_frame_keeps_its_number_and_has_even_sides() {
+        let small = frame(100, 60, 90).fitted(41);
+        assert_eq!((small.width, small.height, small.seq), (40, 24, 7));
+        assert_eq!(small.data.len(), 40 * 24 * 4);
+        assert_eq!(small.data[0], 90);
+        let same = frame(100, 60, 90);
+        assert!(Arc::ptr_eq(&same.clone().fitted(100).data, &same.data));
+        assert_eq!(frame(101, 61, 90).fitted(200).width, 100);
+    }
+
+    #[test]
+    fn a_black_frame_may_have_a_few_stray_pixels() {
+        assert!(frame(100, 100, 0).is_black());
+        assert!(!frame(100, 100, 40).is_black());
+        let mut data = vec![0u8; 100 * 100 * 4];
+        data[..9 * 4].fill(255);
+        assert!(Frame { data: data.clone().into(), ..frame(100, 100, 0) }.is_black());
+        data[..50 * 4].fill(255);
+        assert!(!Frame { data: data.into(), ..frame(100, 100, 0) }.is_black());
     }
 }
 
@@ -73,6 +124,9 @@ pub use gate::{Busy, Cancelled, TimedOut};
 pub mod macos;
 #[cfg(target_os = "macos")]
 mod macos_stream;
+/// The lock screen's picture (realtimex-link#18).
+#[cfg(target_os = "macos")]
+pub mod macos_locked_stream;
 /// Process snapshots, to name a window's app.
 #[cfg(windows)]
 pub mod procs;

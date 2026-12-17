@@ -1,12 +1,12 @@
 //! The lock screen's picture (realtimex-link#11, Addendum 8 / S2b): while the owner's session is
-//! locked, ScreenCaptureKit gives a blank picture, and CGDisplayCreateImage shows the lock
-//! screen. Only then is it used; ScreenCaptureKit stays the normal path.
+//! locked, ScreenCaptureKit gives a blank picture; a display stream
+//! (rtx_screens::macos_locked_stream) shows the lock screen, and CGDisplayCreateImage where that
+//! stream doesn't work. Only then are they used; ScreenCaptureKit stays the normal path.
 
 use std::ffi::c_void;
-use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use rtx_screens::image::{encode_jpeg_bgra, fit_width, scale_bgra, thumbnail_bgra, Bgra};
+use rtx_screens::image::{encode_jpeg_bgra, thumbnail_bgra, Bgra};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -72,8 +72,7 @@ fn display_id(display: Option<&str>) -> Result<u32> {
 
 /// The picture of `display` (None: the main display) as packed BGRA rows, through
 /// CGDisplayCreateImage.
-fn display_bgra<T>(display: Option<&str>, with: impl FnOnce(&Bgra) -> Result<T>) -> Result<T> {
-    let id = display_id(display)?;
+fn display_bgra<T>(id: u32, with: impl FnOnce(&Bgra) -> Result<T>) -> Result<T> {
     // SAFETY: CG and CF objects made and released here; the bytes are read while the data lives.
     unsafe {
         let image = CGDisplayCreateImage(id);
@@ -107,26 +106,37 @@ fn display_bgra<T>(display: Option<&str>, with: impl FnOnce(&Bgra) -> Result<T>)
     }
 }
 
+fn shot(image: &Bgra, max_width: u32) -> Result<super::super::Shot> {
+    let (jpeg, width, height) = encode_jpeg_bgra(image, max_width as usize)?;
+    Ok(super::super::Shot {
+        jpeg,
+        thumb: thumbnail_bgra(image),
+        width: width as u32,
+        height: height as u32,
+        title: "display".into(),
+        text: Vec::new(),
+    })
+}
+
 /// A screenshot of the lock screen.
 pub fn screenshot(display: Option<&str>, max_width: u32) -> Result<super::super::Shot> {
-    display_bgra(display, |image| {
-        let (jpeg, width, height) = encode_jpeg_bgra(image, max_width as usize)?;
-        Ok(super::super::Shot {
-            jpeg,
-            thumb: thumbnail_bgra(image),
-            width: width as u32,
-            height: height as u32,
-            title: "display".into(),
-            text: Vec::new(),
-        })
-    })
+    let id = display_id(display)?;
+    match rtx_screens::macos_locked_stream::frame(id) {
+        Ok(frame) => shot(&Bgra {
+            width: frame.width as usize,
+            height: frame.height as usize,
+            stride: frame.width as usize * 4,
+            data: &frame.data,
+        }, max_width),
+        Err(_) => display_bgra(id, |image| shot(image, max_width)),
+    }
 }
 
 /// A live-view frame of the lock screen.
 pub fn frame(display: Option<&str>, max_width: u32) -> Result<super::super::Frame> {
-    display_bgra(display, |image| {
-        let (width, height) = fit_width(image.width, image.height, max_width as usize);
-        let data: Arc<[u8]> = scale_bgra(image, width, height).into();
-        Ok(super::super::Frame { data, width: width as u32, height: height as u32, seq: 0 })
-    })
+    let id = display_id(display)?;
+    match rtx_screens::macos_locked_stream::frame(id) {
+        Ok(frame) => Ok(frame.fitted(max_width)),
+        Err(_) => display_bgra(id, |image| Ok(super::super::Frame::scaled(image, max_width))),
+    }
 }
