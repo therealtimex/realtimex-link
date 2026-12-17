@@ -217,8 +217,8 @@ pub fn console_session() -> Option<u32> {
     console_bridge().map(|bridge| bridge.id)
 }
 
-/// Whether an input request goes through the job (I4): loginwindow holds Secure Input in the
-/// session in front. Only the daemon decides this (C4).
+/// Whether an input request goes through the job (I4): the session in front is the login window
+/// or locked. Only the daemon decides this (C4).
 pub fn via_job(op: &str) -> bool {
     // `paste_text` too (realtimex-link#18): rtx-control types it there.
     matches!(op, "key" | "keysym" | "move" | "button" | "scroll" | "paste_text")

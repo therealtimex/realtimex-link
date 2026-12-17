@@ -57,8 +57,20 @@ pub fn capture_display_frame_on(display: Option<&str>, max_width: u32) -> Result
 /// The displays (CoreGraphics only: also at the lock screen and the login window), each with
 /// its bounds in global points, where posted mouse events land (realtimex-link#12).
 pub fn displays() -> Result<Vec<crate::displays::Display>> {
-    Ok(rtx_screens::displays()?
-        .into_iter()
+    Ok(placed(rtx_screens::displays()?))
+}
+
+/// The same, off the main thread, with the names `known` has (realtimex-link#18).
+pub fn displays_again(known: &[crate::displays::Display]) -> Result<Vec<crate::displays::Display>> {
+    let names = known
+        .iter()
+        .filter_map(|display| Some((display.info.id.parse().ok()?, display.info.name.clone())))
+        .collect();
+    Ok(placed(rtx_screens::macos::displays_named(&names)?))
+}
+
+fn placed(list: Vec<crate::displays::DisplayInfo>) -> Vec<crate::displays::Display> {
+    list.into_iter()
         .map(|info| {
             let bounds = unsafe { CGDisplayBounds(info.id.parse().unwrap_or(0)) };
             crate::displays::Display {
@@ -71,7 +83,7 @@ pub fn displays() -> Result<Vec<crate::displays::Display>> {
                 info,
             }
         })
-        .collect())
+        .collect()
 }
 
 type CGEventRef = *mut c_void;

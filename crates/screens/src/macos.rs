@@ -832,6 +832,12 @@ extern "C" {
 /// order. CoreGraphics only, so no ScreenCaptureKit request (and its one-at-a-time gate) is
 /// taken: it works at the lock screen and the login window too (realtimex-link#12).
 pub fn displays() -> Result<Vec<DisplayInfo>> {
+    displays_named(&screen_names())
+}
+
+/// The displays with names read before: CoreGraphics only, so another thread than the main one
+/// may ask (AppKit's names may not be read there).
+pub fn displays_named(names: &std::collections::HashMap<u32, String>) -> Result<Vec<DisplayInfo>> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
     // SAFETY: the buffer holds `ids.len()` ids and CoreGraphics writes at most that many.
@@ -840,7 +846,6 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
         bail!("cannot list the displays (CoreGraphics error {error})");
     }
     let main = CGMainDisplayID();
-    let names = screen_names();
     let mut list: Vec<DisplayInfo> = ids[..count.min(ids.len() as u32) as usize]
         .iter()
         .copied()

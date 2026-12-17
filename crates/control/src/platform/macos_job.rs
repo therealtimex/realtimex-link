@@ -39,8 +39,9 @@ fn unavailable(message: &str) -> anyhow::Error {
     super::super::InputError { code: "input-unavailable", message: message.to_string() }.into()
 }
 
-/// How long the job may take to answer: it only posts, in milliseconds.
-const ANSWER_LIMIT: Duration = Duration::from_secs(2);
+/// How long the job may take to answer. It posts in milliseconds; its first post asks TCC and
+/// WindowServer, which take longer at a busy lock screen.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// Send the events, in order, and wait for the job to say macOS took them (realtimex-link#18):
 /// a request is only performed when they were posted.

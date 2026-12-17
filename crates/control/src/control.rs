@@ -145,6 +145,12 @@ struct Controller {
     to_main: Sender<Msg>,
     /// The thread that takes live-view frames (macOS), from the first one on.
     frames: Option<Sender<WantedFrame>>,
+    /// The thread that reads the displays again (macOS).
+    #[cfg(target_os = "macos")]
+    rereads: Option<Sender<(Value, Vec<Display>)>>,
+    /// The request being handled goes through the login-window job (macOS, locked or at the
+    /// login window).
+    via_job: bool,
     /// The accessibility runner (ax.rs, realtimex-ai-app#3055 §2.2).
     ax: crate::ax::Ax,
     /// AppKit's window-server connection, made on the first request that needs the screen or
@@ -217,6 +223,40 @@ fn frame_thread(to_main: Sender<Msg>) -> Sender<WantedFrame> {
     wanted
 }
 
+/// The displays, read again on their own thread (macOS).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct DisplaysRead {
+    /// The `displays` request to answer.
+    id: Value,
+    list: Result<Vec<Display>>,
+    /// What the read depended on ([`platform::capture_state`]).
+    state: u64,
+}
+
+/// Read the displays again on their own thread (realtimex-link#18): rtx-linkd asks every few
+/// seconds while a live view is open, and a locked Mac's WindowServer may take seconds to say,
+/// which no key should wait for. One at a time, in order.
+#[cfg(target_os = "macos")]
+fn displays_thread(to_main: Sender<Msg>) -> Sender<(Value, Vec<Display>)> {
+    let (wanted, inbox) = mpsc::channel::<(Value, Vec<Display>)>();
+    std::thread::spawn(move || {
+        for (id, known) in inbox {
+            let list = platform::displays_again(&known);
+            let state = platform::capture_state();
+            if to_main.send(Msg::Displays(DisplaysRead { id, list, state })).is_err() {
+                return;
+            }
+        }
+    });
+    wanted
+}
+
+/// Whether every display in `list` is in `known`: a new one's name is AppKit's to say, on the
+/// main thread.
+fn all_known(list: &[Display], known: &[Display]) -> bool {
+    list.iter().all(|display| known.iter().any(|k| k.info.id == display.info.id))
+}
+
 /// What the control loop waits for: a request line, stdin closing, a peer session, or the
 /// stall watch.
 enum Msg {
@@ -225,6 +265,9 @@ enum Msg {
     Peer(ToMain),
     /// A live-view frame the frame thread took (macOS).
     Frame(TakenFrame),
+    /// The displays, read again for a `displays` request (macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Displays(DisplaysRead),
     Stalled(CaptureStalled),
     /// An accessibility call finished on its worker thread: answered by its id.
     AxDone(crate::ax::Done),
@@ -365,6 +408,13 @@ impl Controller {
         if let Some(found) = self.displays.cached(id) {
             return Ok(found.clone());
         }
+        // Input at a locked screen never waits for WindowServer (realtimex-link#18): the list as
+        // last read, which a live view's `displays` requests keep current.
+        if self.via_job {
+            if let Ok(found) = displays::find(self.displays.list(), id) {
+                return Ok(found.clone());
+            }
+        }
         let list = self.read_displays()?;
         self.displays.set(list);
         displays::find(self.displays.list(), id).cloned()
@@ -432,6 +482,7 @@ impl Controller {
 
     fn handle(&mut self, request: &Value) -> Result<Value> {
         let op = request["op"].as_str().unwrap_or("");
+        self.via_job = request["via"].as_str() == Some("job");
         if !self.window_server && !matches!(op, "permissions" | "status") {
             platform::init_window_server();
             // Remote Control never reads a screenshot's text: no Vision pass per picture.
@@ -443,7 +494,7 @@ impl Controller {
         // the job; every input request says where it goes, so none falls back by accident.
         #[cfg(target_os = "macos")]
         if matches!(op, "move" | "button" | "keysym" | "key" | "scroll" | "paste_text") {
-            let via_job = request["via"].as_str() == Some("job");
+            let via_job = self.via_job;
             self.input()?.route(via_job);
         }
         match op {
@@ -1022,6 +1073,9 @@ pub fn run() -> Result<()> {
         next_peer: 0,
         to_main: to_main.clone(),
         frames: None,
+        #[cfg(target_os = "macos")]
+        rereads: None,
+        via_job: false,
         ax: crate::ax::Ax::default(),
         window_server: false,
     };
@@ -1093,6 +1147,11 @@ pub fn run() -> Result<()> {
                 controller.on_peer(event, &mut out);
                 continue;
             }
+            Msg::Displays(read) => {
+                let answer = controller.on_displays(read);
+                write_line(&mut out, &answer);
+                continue;
+            }
             Msg::Frame(TakenFrame { session, frame, reply }) => {
                 controller.on_frame(session, frame, &reply);
                 continue;
@@ -1134,6 +1193,13 @@ pub fn run() -> Result<()> {
                 reply["id"] = id;
                 write_line(&mut out, &reply);
             }
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if op == "displays" && !controller.displays.list().is_empty() {
+            let to_main = controller.to_main.clone();
+            let rereads = controller.rereads.get_or_insert_with(|| displays_thread(to_main));
+            let _ = rereads.send((id, controller.displays.list().to_vec()));
             continue;
         }
         let result = controller.handle(&request);
@@ -1241,6 +1307,24 @@ impl Controller {
             })
         });
         json!({ "peers": peers, "captureFailing": failing })
+    }
+
+    /// The displays were read again: keep them and answer.
+    fn on_displays(&mut self, read: DisplaysRead) -> Value {
+        let DisplaysRead { id, list, state } = read;
+        let answer = match list {
+            // A display that wasn't there before: read here, with its name.
+            Ok(list) if !all_known(&list, self.displays.list()) => self.handle(&json!({ "op": "displays" })),
+            Ok(mut list) => {
+                list.sort_by_key(|display| (display.info.x, display.info.y));
+                self.displays.set(self.unavailable.filter(list, state));
+                let infos: Vec<&displays::DisplayInfo> =
+                    self.displays.list().iter().map(|display| &display.info).collect();
+                Ok(json!({ "displays": infos }))
+            }
+            Err(error) => Err(error),
+        };
+        response(id, answer)
     }
 
     /// A live-view frame was taken, or failed: note it and send it to its view.

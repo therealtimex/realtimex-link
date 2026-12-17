@@ -195,7 +195,8 @@ pub use hid::serve;
 mod hid {
     use std::ffi::{c_char, c_void};
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::time::Instant;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use super::{jobinput, Event, Handled, Nx, Poster, Sink, NX_FLAGSCHANGED, NX_LMOUSEDRAGGED, NX_MOUSEMOVED, NX_OMOUSEDRAGGED, NX_RMOUSEDRAGGED, NX_SCROLLWHEELMOVED};
 
@@ -275,14 +276,59 @@ mod hid {
     /// The HID system, opened when there is something to post (realtimex-link#18). launchd starts
     /// this job before its session has the console, and macOS refuses to open it then: opening it
     /// once at the start left the login window without input until the job was restarted.
-    #[derive(Default)]
     struct Hid {
         connect: Option<u32>,
+        bounds: Bounds,
         /// The first error since the last answer.
         error: Option<i32>,
     }
 
+    /// The displays' bounds, read on their own thread (realtimex-link#18): they come from
+    /// WindowServer, which may take seconds to answer at a busy lock screen, and no event waits
+    /// for it.
+    struct Bounds {
+        latest: Arc<Mutex<Option<(Area, Instant)>>>,
+        ask: mpsc::SyncSender<()>,
+    }
+
+    /// Left, top, right, bottom in global points.
+    type Area = (i32, i32, i32, i32);
+
+    /// What NX events can say: the limits when the displays' aren't known (macOS keeps the
+    /// pointer on a display itself).
+    const ANYWHERE: Area = (i16::MIN as i32, i16::MIN as i32, i16::MAX as i32, i16::MAX as i32);
+    /// Bounds older than this may be of another session's display mode.
+    const BOUNDS_LAST: Duration = Duration::from_secs(5);
+
+    impl Bounds {
+        fn new() -> Self {
+            let latest = Arc::new(Mutex::new(None));
+            let (ask, asked) = mpsc::sync_channel(1);
+            let shared = latest.clone();
+            std::thread::spawn(move || {
+                for () in asked {
+                    let area = displays_area().map(|area| (area, Instant::now()));
+                    *shared.lock().unwrap_or_else(|p| p.into_inner()) = area;
+                }
+            });
+            Bounds { latest, ask }
+        }
+
+        fn now(&self) -> Area {
+            let latest = *self.latest.lock().unwrap_or_else(|p| p.into_inner());
+            if latest.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(1)) {
+                // Full: already asked.
+                let _ = self.ask.try_send(());
+            }
+            latest.filter(|(_, at)| at.elapsed() < BOUNDS_LAST).map_or(ANYWHERE, |(area, _)| area)
+        }
+    }
+
     impl Hid {
+        fn new() -> Self {
+            Hid { connect: None, bounds: Bounds::new(), error: None }
+        }
+
         fn send(&mut self, kind: u32, location: IOGPoint, data: &[u8; 128], flags: u32, options: u32) {
             // A connection from before a console change may refuse: once more on a new one.
             let mut status = 0;
@@ -342,30 +388,35 @@ mod hid {
             }
         }
 
-        fn bounds(&self) -> (i32, i32, i32, i32) {
-            let mut displays = [0u32; 16];
-            let mut count = 0u32;
-            // SAFETY: the buffer's length is passed.
-            if unsafe { CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) } != 0 || count == 0 {
-                return (0, 0, 0, 0);
-            }
-            let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-            for &display in &displays[..count as usize] {
-                // SAFETY: a display id CoreGraphics just listed.
-                let b = unsafe { CGDisplayBounds(display) };
-                left = left.min(b.x as i32);
-                top = top.min(b.y as i32);
-                right = right.max((b.x + b.width) as i32 - 1);
-                bottom = bottom.max((b.y + b.height) as i32 - 1);
-            }
-            (left, top, right, bottom)
+        fn bounds(&self) -> Area {
+            self.bounds.now()
         }
+    }
+
+    /// The union of the displays' bounds, from WindowServer.
+    fn displays_area() -> Option<Area> {
+        let mut displays = [0u32; 16];
+        let mut count = 0u32;
+        // SAFETY: the buffer's length is passed.
+        if unsafe { CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) } != 0 || count == 0 {
+            return None;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for &display in &displays[..count as usize] {
+            // SAFETY: a display id CoreGraphics just listed.
+            let b = unsafe { CGDisplayBounds(display) };
+            left = left.min(b.x as i32);
+            top = top.min(b.y as i32);
+            right = right.max((b.x + b.width) as i32 - 1);
+            bottom = bottom.max((b.y + b.height) as i32 - 1);
+        }
+        Some((left, top, right, bottom))
     }
 
     /// Post what arrives on `channel` until it closes. True when it closed cleanly; false after a
     /// malformed datagram or a burst past the rate (the caller ends the job).
     pub fn serve(channel: OwnedFd) -> bool {
-        let mut poster = Poster::new(Hid::default(), Instant::now());
+        let mut poster = Poster::new(Hid::new(), Instant::now());
         let mut buffer = [0u8; jobinput::SIZE + 1];
         loop {
             // SAFETY: a SOCK_DGRAM socketpair this process owns; one datagram per call, and a
