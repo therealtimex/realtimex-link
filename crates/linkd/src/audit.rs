@@ -779,6 +779,11 @@ pub fn loggable_key(combo: &str) -> Option<String> {
     if MODIFIERS.contains(&main.as_str()) && parts.len() == 1 {
         return Some(main.clone());
     }
+    // Only modifiers before the key: `a+enter` types an a too.
+    let held = &parts[..parts.len() - 1];
+    if held.iter().any(|part| part != "shift" && !MODIFIERS.contains(&part.as_str())) {
+        return None;
+    }
     // Never longer than a combo: nothing typed rides along.
     if parts.len() > 5 || parts.iter().any(|part| part.chars().count() > 12) {
         return None;
@@ -1076,6 +1081,8 @@ mod tests {
         assert_eq!(loggable_key("a"), None);
         assert_eq!(loggable_key("shift+a"), None);
         assert_eq!(loggable_key("space"), None);
+        assert_eq!(loggable_key("a+enter"), None);
+        assert_eq!(loggable_key("a+ctrl+enter"), None);
         assert_eq!(loggable_key("f25"), None);
         // Physical keys: Ctrl held, then S, is ctrl+s; a letter alone is typing.
         let mut kinds = Map::new();

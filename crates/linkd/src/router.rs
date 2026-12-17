@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
-use crate::actions::{is_physical_key, run_actions};
+use crate::actions::{is_physical_key, run_actions, Ran};
 use crate::audit::{self, Outcome, Who};
 use crate::backend::Backend;
 use crate::clients::Authenticated;
@@ -1134,17 +1134,12 @@ fn describe_action(
 }
 
 /// At the login window and the lock screen (`secure`) what is typed is a password: the live
-/// views are told that something was typed, never what (realtimex-link#18).
+/// views are told that something was typed, never what (realtimex-link#18). Key names are left
+/// out whole: `a+shift` and `space` type a character too.
 fn without_typed(mut shown: serde_json::Map<String, Value>, secure: bool) -> serde_json::Map<String, Value> {
     if secure {
         shown.remove("text");
-        // A key press that types a character is typing too; Enter, Tab or ⌘Q may be named.
-        let types = shown
-            .get("keys")
-            .and_then(Value::as_str)
-            .is_some_and(|keys| keys.rsplit('+').next().unwrap_or_default().chars().count() <= 1);
-        if types {
-            shown.remove("keys");
+        if shown.remove("keys").is_some() {
             shown.insert("type".into(), json!("type"));
         }
     }
@@ -1162,9 +1157,7 @@ async fn perform_actions(
     display: Option<&str>,
     shown_on: Option<&str>,
 ) -> ApiResult<Value> {
-    // Before they run: an Enter among them may unlock the screen (realtimex-link#18).
-    let secure = crate::helper::input_via_job("key");
-    let performed = run_actions(&shared.backend, actions, live_view, display).await?;
+    let Ran { performed, secure } = run_actions(&shared.backend, actions, live_view, display).await?;
     // A person's pointer moves and keystrokes are not news for the other live views, nor for
     // the log.
     if quiet {
@@ -3041,11 +3034,13 @@ mod tests {
         let typed = json!({ "type": "type", "text": "hunter2" });
         assert_eq!(shown(typed.clone(), false), typed);
         assert_eq!(shown(typed, true), json!({ "type": "type" }));
-        for keys in ["a", "shift+a", "shift++"] {
+        for keys in ["a", "shift+a", "shift++", "a+shift", "space", " Space ", "A + Shift", "enter"] {
             assert_eq!(shown(json!({ "type": "key", "keys": keys }), true), json!({ "type": "type" }));
         }
-        let enter = json!({ "type": "key", "keys": "enter" });
-        assert_eq!(shown(enter.clone(), true), enter);
+        let combo = json!({ "type": "key", "keys": "ctrl+l" });
+        assert_eq!(shown(combo.clone(), false), combo);
+        let click = json!({ "type": "click", "x": 1, "y": 2 });
+        assert_eq!(shown(click.clone(), true), click);
     }
 
     #[test]
