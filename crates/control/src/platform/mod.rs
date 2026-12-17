@@ -155,8 +155,8 @@ pub fn capture_state() -> u64 {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    capture_bounded, capture_state, control_permissions, focus_window, list_windows,
-    permission_owner, request_control_permission, screen_locked, screenshot_needs_input, Input,
+    capture_bounded, capture_state, control_permissions, displays_again, focus_window,
+    list_windows, permission_owner, request_control_permission, screen_locked, screenshot_needs_input, Input,
 };
 
 /// macOS, under Link's supervisor (realtimex-link#11): the login-window job's channel.
