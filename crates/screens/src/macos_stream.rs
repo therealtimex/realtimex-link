@@ -176,8 +176,9 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams {
 /// recently.
 const MAX_STREAMS: usize = 4;
 
-/// Whether ScreenCaptureKit's own scaling was found to give black here: an Intel Iris Mac mini on
-/// macOS 15 sends every scaled-down stream black and the full-size one right (realtimex-link#18).
+/// Whether ScreenCaptureKit's own scaling was found to give black here: a 2014 Mac mini
+/// (Intel Iris, macOS 15 through OpenCore Legacy Patcher) sends every scaled-down stream black and
+/// the full-size one right (realtimex-link#18).
 static SCALES_BLACK: AtomicBool = AtomicBool::new(false);
 /// The last full-size frame scaled here, with the width it was asked for.
 static SCALED: Mutex<Option<(u64, u32, Frame)>> = Mutex::new(None);
