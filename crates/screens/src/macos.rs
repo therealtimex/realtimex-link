@@ -1,5 +1,6 @@
-//! Window screenshots through ScreenCaptureKit's single-window filter: the window's own content,
-//! even when other windows cover it (verified in the #2453 spike; a display crop would show
+//! Window screenshots through ScreenCaptureKit's single-window filter: the window's own content
+//! and, from macOS 14.2, what is attached to it (sheets, menus, popovers, child windows:
+//! `includeChildWindows` is on by default), even when other windows cover it (verified in the #2453 spike; a display crop would show
 //! whatever covers the window). Needs the Screen Recording permission of the launching app.
 //!
 //! Every screenshot is also read with Vision's on-device text recognition (`core::window_text`
@@ -18,13 +19,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{msg_send, AllocAnyThread};
+use objc2::{msg_send, sel, AllocAnyThread};
 use objc2_core_foundation::{
     CFDictionary, CFMutableData, CFRetained, CFString, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, CGMainDisplayID,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality, CGMainDisplayID,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
 use objc2_image_io::{kCGImageDestinationLossyCompressionQuality, CGImageDestination};
@@ -326,6 +327,9 @@ fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>> {
 
 /// Packed BGRA, as rtx-screens' shared image code reads it: 32-bit little-endian, alpha skipped.
 const BGRA: u32 = CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+/// The same with alpha, the colours multiplied by it.
+const BGRA_ALPHA: u32 =
+    CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
 
 /// The thumbnail for change detection (THUMB_WIDTH × THUMB_HEIGHT grayscale): the picture's own
 /// pixels, area-averaged by [`thumbnail_bgra`] as on every other platform. Drawn straight into a
@@ -458,12 +462,26 @@ fn capture_image(
     stop: Option<&AtomicBool>,
 ) -> Result<CFRetained<CGImage>> {
     let (width, height) = fit(filter, max_width, what)?;
+    request_image(filter, &configuration(width, height), what, stop)
+}
+
+/// A picture of `width` × `height` pixels, without the pointer.
+fn configuration(width: usize, height: usize) -> Retained<SCStreamConfiguration> {
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
         config.setWidth(width);
         config.setHeight(height);
         config.setShowsCursor(false);
     }
+    config
+}
+
+fn request_image(
+    filter: &SCContentFilter,
+    config: &SCStreamConfiguration,
+    what: &str,
+    stop: Option<&AtomicBool>,
+) -> Result<CFRetained<CGImage>> {
     let answer = GATE
         .run(
             "screenshot",
@@ -483,7 +501,7 @@ fn capture_image(
                 unsafe {
                     SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
                         filter,
-                        &config,
+                        config,
                         Some(&block),
                     )
                 };
@@ -563,10 +581,11 @@ pub fn capture_listed_window(
 }
 
 /// [`capture_listed_window`] for a caller that keeps windows out of its screenshots
-/// (realtimex-ai-app#3638). The single-window filter already shows that window alone, so the
-/// windows to exclude are not listed: the window asked for must not be one of them
+/// (realtimex-ai-app#3638). The single-window filter shows that window and what is attached to
+/// it, so the windows to exclude are not listed: the window asked for must not be one of them
 /// ([`TargetExcluded`](crate::ExclusionError::TargetExcluded)), and the admission is asked once
-/// the picture is here. The binding is shared with [`capture_listed_window`]: it names the
+/// the picture is here. An excluded window attached to it is not kept out
+/// (realtimex-ai-app#4129). The binding is shared with [`capture_listed_window`]: it names the
 /// window to shoot, nothing of the policy.
 pub fn capture_listed_window_with_options(
     id: u32,
@@ -589,6 +608,158 @@ pub fn capture_listed_window_with_options(
             }
         })?;
     encode_admitted(options, image, |image| shot_of(&image, title.to_string()))
+}
+
+/// Whether macOS offers to leave out, or add, the windows attached to a window (macOS 14.2).
+pub fn attached_windows_supported() -> bool {
+    supported()
+        && AnyClass::get(c"SCStreamConfiguration")
+            .is_some_and(|class| class.responds_to(sel!(setIncludeChildWindows:)))
+}
+
+/// A picture of one window at full scale, in memory only: nothing of it is encoded or read for
+/// text before [`into_shot`](Self::into_shot) (realtimex-ai-app#4082).
+pub struct WindowPicture {
+    image: CFRetained<CGImage>,
+    scale: f64,
+}
+
+impl WindowPicture {
+    pub fn width(&self) -> usize {
+        CGImage::width(Some(&self.image))
+    }
+
+    pub fn height(&self) -> usize {
+        CGImage::height(Some(&self.image))
+    }
+
+    /// Pixels per point.
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Top-down rows of `width * 4` bytes: blue, green, red, alpha, the colours multiplied by
+    /// alpha. Where there is no window, all four are 0.
+    pub fn bgra(&self) -> Result<Vec<u8>> {
+        let (width, height) = (self.width(), self.height());
+        let mut pixels = vec![0u8; width * 4 * height];
+        draw(&self.image, width, height, BGRA_ALPHA, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// The picture without the empty space at its right and bottom, so scaled that the window
+    /// itself, `window_width` points wide, is at most `max_width` pixels wide, and all of it at
+    /// most `max_total`.
+    pub fn into_shot(
+        self,
+        title: &str,
+        window_width: f64,
+        max_width: u32,
+        max_total: u32,
+    ) -> Result<Shot> {
+        let (width, height) = (self.width(), self.height());
+        let (used_width, used_height) = used(&self.bgra()?, width);
+        if used_width == 0 {
+            bail!("the picture is empty");
+        }
+        let used = (used_width.min(width), used_height.min(height));
+        let window = window_width * self.scale;
+        let (out_width, out_height) = scaled(used, window, max_width, max_total);
+        let part = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(used.0 as f64, used.1 as f64),
+        );
+        let image = CGImage::with_image_in_rect(Some(&self.image), part).context("cut")?;
+        if (out_width, out_height) == used {
+            return shot_of(&image, title.to_string());
+        }
+        let mut pixels = vec![0u8; out_width * 4 * out_height];
+        let ctx = draw(&image, out_width, out_height, BGRA_ALPHA, &mut pixels)?;
+        let image = CGBitmapContextCreateImage(Some(&ctx)).context("scale")?;
+        shot_of(&image, title.to_string())
+    }
+}
+
+/// Columns and rows of `bgra` (rows of `width` pixels) up to the last one with anything in it.
+fn used(bgra: &[u8], width: usize) -> (usize, usize) {
+    let (mut columns, mut rows) = (0, 0);
+    for (y, row) in bgra.chunks_exact(width * 4).enumerate() {
+        if let Some(x) = row.as_chunks::<4>().0.iter().rposition(|p| p[3] != 0) {
+            columns = columns.max(x + 1);
+            rows = y + 1;
+        }
+    }
+    (columns, rows)
+}
+
+/// The size of a picture of `used` pixels in which the window is `window` pixels wide.
+fn scaled(used: (usize, usize), window: f64, max_width: u32, max_total: u32) -> (usize, usize) {
+    let k = (f64::from(max_width) / window.max(1.0))
+        .min(f64::from(max_total) / used.0 as f64)
+        .min(1.0);
+    let side = |n: usize| ((n as f64 * k).round() as usize).max(1);
+    (side(used.0), side(used.1))
+}
+
+/// Draws all of `image` into `pixels`, `width` × `height` of them.
+fn draw(
+    image: &CGImage,
+    width: usize,
+    height: usize,
+    format: u32,
+    pixels: &mut [u8],
+) -> Result<CFRetained<CGContext>> {
+    assert!(pixels.len() >= width * 4 * height);
+    let space = CGColorSpace::new_device_rgb().context("RGB color space")?;
+    let data = pixels.as_mut_ptr().cast();
+    let ctx =
+        unsafe { CGBitmapContextCreate(data, width, height, 8, width * 4, Some(&space), format) }
+            .context("bitmap context")?;
+    CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
+    let all = CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(width as f64, height as f64),
+    );
+    CGContext::draw_image(Some(&ctx), all, Some(image));
+    Ok(ctx)
+}
+
+/// A picture at full scale of a window the list describes (as for [`capture_listed_window`]),
+/// `canvas` points large, with the windows attached to it or without them. From macOS 14.2 (see
+/// [`attached_windows_supported`]).
+///
+/// What is shown starts at the canvas's top left: the window, or with windows that stick out of
+/// it, the rectangle around all of them. A canvas too small for that gets a smaller picture.
+/// It keeps no window out: not for a caller with windows to exclude (realtimex-ai-app#4129).
+pub fn capture_listed_window_picture(
+    id: u32,
+    pid: i32,
+    frame: [f64; 4],
+    canvas: (f64, f64),
+    attached: bool,
+    stop: &AtomicBool,
+) -> Result<WindowPicture> {
+    if !attached_windows_supported() {
+        bail!("pictures with or without attached windows need macOS 14.2 or later");
+    }
+    let window = bound_window(id, pid, frame, stop)?;
+    let filter = unsafe {
+        SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+    };
+    let what = format!("window {id}");
+    let scale = f64::from(unsafe { filter.pointPixelScale() });
+    let (width, height) = (canvas.0 * scale, canvas.1 * scale);
+    if width < 1.0 || height < 1.0 {
+        bail!("{what} has no visible size");
+    }
+    let config = configuration(width.round() as usize, height.round() as usize);
+    unsafe { config.setIncludeChildWindows(attached) };
+    let image = request_image(&filter, &config, &what, Some(stop)).inspect_err(|e| {
+        if !is_pending(e) {
+            unbind(id);
+        }
+    })?;
+    Ok(WindowPicture { image, scale })
 }
 
 fn bound_window(
@@ -643,8 +814,9 @@ pub fn capture_window(id: u32, max_width: u32) -> Result<Shot> {
 }
 
 /// [`capture_window`] for a caller that keeps windows out of its screenshots
-/// (realtimex-ai-app#3638): the single-window filter shows that window alone, so the window
-/// asked for must only not be one of them, and nothing is listed to find them.
+/// (realtimex-ai-app#3638): the single-window filter shows that window and what is attached to
+/// it, so the window asked for must only not be one of them, and nothing is listed to find them.
+/// An excluded window attached to it is not kept out (realtimex-ai-app#4129).
 pub fn capture_window_with_options(
     id: u32,
     max_width: u32,
@@ -927,7 +1099,6 @@ fn screen_names() -> std::collections::HashMap<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_core_graphics::CGBitmapContextCreateImage;
 
     /// A picture's thumbnail is its pixels' (image::thumbnail_bgra), whichever way it came: the
     /// same picture always gives the same cells, so a wait sees no change where there is none.
@@ -956,6 +1127,56 @@ mod tests {
         let thumb = thumbnail(&image).unwrap();
         assert_eq!(thumb.len(), crate::image::THUMB_WIDTH * crate::image::THUMB_HEIGHT);
         assert_eq!(thumb, expected);
+    }
+
+    /// A window of `w` × `h` at the top left of a clear canvas.
+    fn picture(canvas: (usize, usize), w: usize, h: usize, scale: f64) -> WindowPicture {
+        let mut pixels = vec![0u8; canvas.0 * 4 * canvas.1];
+        for y in 0..h {
+            pixels[y * canvas.0 * 4..][..w * 4].fill(255);
+        }
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        let data = pixels.as_mut_ptr().cast();
+        let (width, height) = canvas;
+        let ctx = unsafe {
+            CGBitmapContextCreate(data, width, height, 8, width * 4, Some(&space), BGRA_ALPHA)
+        }
+        .unwrap();
+        let image = CGBitmapContextCreateImage(Some(&ctx)).unwrap();
+        WindowPicture { image, scale }
+    }
+
+    #[test]
+    fn a_pictures_pixels_are_top_down_and_clear_where_nothing_is() {
+        let p = picture((6, 4), 3, 2, 1.0);
+        let pixels = p.bgra().unwrap();
+        let alpha: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+        let (on, off) = ([255, 255, 255, 0, 0, 0], [0; 6]);
+        assert_eq!(alpha, [on, on, off, off].concat());
+        assert_eq!(used(&pixels, 6), (3, 2));
+        assert_eq!(used(&[0; 6 * 4 * 4], 6), (0, 0));
+    }
+
+    /// realtimex-ai-app#4082: a menu that sticks out makes the picture larger, not the window
+    /// smaller.
+    #[test]
+    fn the_window_keeps_its_size_whatever_sticks_out_of_it() {
+        // 1280 points at 2x is 2560 pixels, shown 1920 wide.
+        assert_eq!(scaled((2560, 1600), 2560.0, 1920, 3840), (1920, 1200));
+        assert_eq!(scaled((2960, 1600), 2560.0, 1920, 3840), (2220, 1200));
+        // Small windows are not enlarged, and a very wide picture gives in.
+        assert_eq!(scaled((900, 500), 640.0, 1920, 3840), (900, 500));
+        assert_eq!(scaled((6000, 1000), 1000.0, 1920, 3000), (3000, 500));
+
+        set_text_recognition(false);
+        let size = |p: WindowPicture, points, max| {
+            let shot = p.into_shot("made up", points, max, 3840).unwrap();
+            (shot.width, shot.height)
+        };
+        assert_eq!(size(picture((900, 700), 640, 400, 2.0), 320.0, 1920), (640, 400));
+        assert_eq!(size(picture((900, 700), 800, 400, 2.0), 320.0, 320), (400, 200));
+        assert!(picture((90, 70), 0, 0, 1.0).into_shot("", 9.0, 9, 9).is_err());
+        set_text_recognition(true);
     }
 
     #[test]
