@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 
-use crate::image::{encode_jpeg_bgra, thumbnail_bgra, Bgra};
+use crate::image::{encode_jpeg_sized, fit_width, fit_window, thumbnail_bgra, Bgra};
 use crate::text::TextLine;
 use crate::window::WindowInfo;
 use anyhow::{bail, Result};
@@ -188,6 +188,74 @@ pub fn capture_window_with_options(
     init();
     check_exclusions(options, Some(id))?;
     let hwnd = hwnd_of(id);
+    with_window(id, |img, _| {
+        encode_admitted(options, img, |img| shot_from(img, max_width, title(hwnd)))
+    })
+}
+
+/// Where a window is on the desktop, in physical pixels: left, top, width and height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlace {
+    /// What can be seen of it, without the invisible borders it is resized with.
+    pub frame: [i32; 4],
+    /// All of it. Its shape (`GetWindowRgn`) starts at this one's left and top.
+    pub rect: [i32; 4],
+}
+
+/// The pixels of one window alone, whatever covers it, in memory only: nothing of them is encoded
+/// or read for text (realtimex-ai-app#4161).
+pub struct WindowPixels {
+    /// A window that isn't DPI aware draws at its own size, which Windows then stretches to
+    /// [`WindowPlace::frame`]; every other one has that size.
+    pub width: usize,
+    pub height: usize,
+    /// Top-down rows of `width * 4` bytes: blue, green, red, and a fourth byte that says nothing.
+    /// Black also where the window is see-through.
+    pub data: Vec<u8>,
+    /// Read just before the pixels.
+    pub place: WindowPlace,
+}
+
+/// The visible part of one window at the size it draws itself, for a caller that puts windows
+/// together. It waits for the window's app as long as that takes, and keeps no window out: not for
+/// a caller with windows to exclude.
+pub fn window_pixels(id: u32) -> Result<WindowPixels> {
+    init();
+    with_window(id, |img, place| {
+        let mut data = Vec::with_capacity(img.width * 4 * img.height);
+        for row in img.data.chunks(img.stride).take(img.height) {
+            data.extend_from_slice(&row[..img.width * 4]);
+        }
+        Ok(WindowPixels {
+            width: img.width,
+            height: img.height,
+            data,
+            place,
+        })
+    })
+}
+
+/// A finished picture, so scaled that the window in it, `window_width` of its pixels wide, is at
+/// most `max_width` pixels wide, and all of it at most `max_total`.
+pub fn shot_of_pixels(
+    img: &Bgra,
+    title: &str,
+    window_width: usize,
+    max_width: u32,
+    max_total: u32,
+) -> Result<Shot> {
+    let size = fit_window(
+        (img.width, img.height),
+        window_width,
+        max_width as usize,
+        max_total as usize,
+    );
+    shot_sized(img, size, title.to_string())
+}
+
+/// Calls `use_it` with the visible part of window `id`, as it draws it itself.
+fn with_window<T>(id: u32, use_it: impl FnOnce(&Bgra, WindowPlace) -> Result<T>) -> Result<T> {
+    let hwnd = hwnd_of(id);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         bail!("window {id} is gone");
     }
@@ -216,6 +284,11 @@ pub fn capture_window_with_options(
         sx(fr.right - fr.left).clamp(1, w - cx),
         sy(fr.bottom - fr.top).clamp(1, h - cy),
     );
+    let of = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+    let place = WindowPlace {
+        frame: of(fr),
+        rect: of(wr),
+    };
 
     unsafe {
         let screen = GetDC(None);
@@ -233,11 +306,11 @@ pub fn capture_window_with_options(
             ..Default::default()
         };
         let mut bits: *mut c_void = ptr::null_mut();
-        let result = (|| -> Result<Shot> {
+        let result = (|| -> Result<T> {
             let dib = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let old = SelectObject(mem, dib.into());
             let printed = PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT).as_bool();
-            let shot = if printed && !bits.is_null() {
+            let used = if printed && !bits.is_null() {
                 let stride = w as usize * 4;
                 let data = std::slice::from_raw_parts(bits as *const u8, stride * h as usize);
                 let offset = cy as usize * stride + cx as usize * 4;
@@ -247,13 +320,13 @@ pub fn capture_window_with_options(
                     stride,
                     data: &data[offset..],
                 };
-                encode_admitted(options, &img, |img| shot_from(img, max_width, title(hwnd)))
+                use_it(&img, place)
             } else {
                 Err(anyhow::anyhow!("PrintWindow failed for window {id}"))
             };
             SelectObject(mem, old);
             let _ = DeleteObject(dib.into());
-            shot
+            used
         })();
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
@@ -262,9 +335,13 @@ pub fn capture_window_with_options(
 }
 
 fn shot_from(img: &Bgra, max_width: u32, title: String) -> Result<Shot> {
-    let (jpeg, width, height) = encode_jpeg_bgra(img, max_width as usize)?;
+    let size = fit_width(img.width, img.height, max_width as usize);
+    shot_sized(img, size, title)
+}
+
+fn shot_sized(img: &Bgra, (width, height): (usize, usize), title: String) -> Result<Shot> {
     Ok(Shot {
-        jpeg,
+        jpeg: encode_jpeg_sized(img, width, height)?,
         thumb: thumbnail_bgra(img),
         width: width as u32,
         height: height as u32,
@@ -673,4 +750,57 @@ fn halve(bytes: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
         }
     }
     (out, nw, nh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, ShowWindow,
+        SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    unsafe extern "system" fn window_proc(w: HWND, message: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(w, message, a, b) }
+    }
+
+    #[test]
+    fn a_windows_pixels_come_with_its_place_until_it_is_gone() {
+        init();
+        let hwnd = unsafe {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: w!("rtx-screens-made-up"),
+                ..Default::default()
+            });
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("rtx-screens-made-up"),
+                w!("Made-up"),
+                WS_OVERLAPPEDWINDOW,
+                40,
+                50,
+                640,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        let id = hwnd.0 as usize as u32;
+        let got = window_pixels(id).unwrap();
+        assert_eq!(got.place.rect, [40, 50, 640, 480]);
+        let [left, top, width, height] = got.place.frame;
+        assert!(left >= 40 && top >= 50 && left + width <= 680 && top + height <= 530);
+        assert_eq!((got.width as i32, got.height as i32), (width, height));
+        assert_eq!(got.data.len(), got.width * got.height * 4);
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        assert!(window_pixels(id).is_err());
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        assert!(window_pixels(id).is_err());
+    }
 }
