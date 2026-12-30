@@ -68,6 +68,22 @@ pub fn fit_width(width: usize, height: usize, max_width: usize) -> (usize, usize
     }
 }
 
+/// Size of a picture of `(width, height)`, scaled down so that the window in it, `window` pixels
+/// wide, is at most `max_width` pixels wide, and all of it at most `max_total`. A picture of the
+/// window alone gets the size [`fit_width`] gives it.
+pub fn fit_window(
+    (width, height): (usize, usize),
+    window: usize,
+    max_width: usize,
+    max_total: usize,
+) -> (usize, usize) {
+    let side = |n: usize| match window > max_width {
+        true => (n * max_width / window).max(1),
+        false => n,
+    };
+    fit_width(side(width), side(height), max_total)
+}
+
 /// `img` area-averaged to `ow` x `oh`, as packed BGRA (stride `ow * 4`, alpha 255). The same
 /// pixels as [`box_sample`], about 10x faster: each band of source rows is summed once into a row
 /// of column totals, then each output pixel adds its columns and divides once (#2683: the live
@@ -120,6 +136,11 @@ pub fn scale_bgra(img: &Bgra, ow: usize, oh: usize) -> Vec<u8> {
 /// Returns the JPEG bytes and the encoded width and height.
 pub fn encode_jpeg_bgra(img: &Bgra, max_width: usize) -> anyhow::Result<(Vec<u8>, usize, usize)> {
     let (ow, oh) = fit_width(img.width, img.height, max_width);
+    Ok((encode_jpeg_sized(img, ow, oh)?, ow, oh))
+}
+
+/// JPEG (quality 75) of `img`, area-averaged to `ow` x `oh`.
+pub fn encode_jpeg_sized(img: &Bgra, ow: usize, oh: usize) -> anyhow::Result<Vec<u8>> {
     let packed = scale_bgra(img, ow, oh);
     let mut jpeg = Vec::new();
     jpeg_encoder::Encoder::new(&mut jpeg, 75).encode(
@@ -128,7 +149,7 @@ pub fn encode_jpeg_bgra(img: &Bgra, max_width: usize) -> anyhow::Result<(Vec<u8>
         u16::try_from(oh)?,
         jpeg_encoder::ColorType::Bgra,
     )?;
-    Ok((jpeg, ow, oh))
+    Ok(jpeg)
 }
 
 #[cfg(test)]
@@ -174,6 +195,18 @@ mod tests {
         );
         let (_, w, h) = encode_jpeg_bgra(&img, 4000).unwrap();
         assert_eq!((w, h), (2560, 1440), "never upscaled");
+    }
+
+    #[test]
+    fn a_window_keeps_its_size_in_a_larger_picture() {
+        for (width, height) in [(2560, 1440), (2001, 1333), (640, 480)] {
+            let alone = fit_width(width, height, 1920);
+            assert_eq!(fit_window((width, height), width, 1920, 3840), alone);
+        }
+        assert_eq!(fit_window((3000, 1500), 2560, 1920, 3840), (2250, 1125));
+        assert_eq!(fit_window((900, 700), 640, 1920, 3840), (900, 700));
+        assert_eq!(fit_window((5120, 1440), 1000, 1920, 3840), (3840, 1080));
+        assert_eq!(fit_window((9000, 1), 4000, 1920, 3840), (3840, 1));
     }
 
     /// A thumbnail of one gray level.
